@@ -113,6 +113,8 @@ def ensure_schema(cur) -> None:
     _ensure_abuse_rule(cur)
     # 簡介頁的瀏覽紀錄參照 mmg(id)，必須排在 _ensure_mmg 之後。
     _ensure_intro_view(cur)
+    # 操作紀錄參照 users(id)，必須排在 _ensure_users 之後。
+    _ensure_audit_log(cur)
 
     # ★ LINE 是模組，不是每一家都有。沒設定 LINE 的店，資料庫裡就不建
     #   它的表與欄位——那家店用不到的東西不該留在它的資料庫裡。
@@ -709,6 +711,44 @@ def _ensure_intro_view(cur) -> None:
     )
     cur.execute(
         "CREATE INDEX IF NOT EXISTS intro_view_viewed_at ON intro_view (viewed_at)"
+    )
+
+
+def _ensure_audit_log(cur) -> None:
+    """管理操作紀錄：店家人員做了哪些特權操作，以及沒有權限卻去試的。
+
+    寫入、合併、保留期限與列表都在 admin_utils/audit.py。
+
+    ★ 對象與動作代碼各有一條形狀檢查。紀錄的規則是不存使用者寫的內容，只存
+      編號、日期與固定的代碼；程式哪天不小心把一段文字傳進來，這兩條讓寫入直接
+      失敗，而不是默默存下。
+    ★ tenant 存店家識別。每家店本來就是自己的資料庫，這一欄看起來多餘，但紀錄
+      被匯出或貼到別處時，每一列自己說得出是哪一家店的。
+    ★ first_at／last_at／hits 是給被拒的嘗試合併用的（見 admin_utils/audit.py）；
+      成功的操作一列就是一次，三個欄位分別是同一個時間與 1。
+    """
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id BIGSERIAL PRIMARY KEY,
+            tenant TEXT NOT NULL,
+            actor_id INTEGER NOT NULL REFERENCES users(id),
+            action TEXT NOT NULL
+                CONSTRAINT audit_log_action_shape CHECK (action ~ '^[a-z_]+\\.[a-z_]+$'),
+            target TEXT
+                CONSTRAINT audit_log_target_shape
+                CHECK (target ~ '^([0-9]{1,18}|[0-9]{4}-[0-9]{2}(-[0-9]{2})?)$'),
+            result TEXT NOT NULL
+                CONSTRAINT audit_log_result CHECK (result IN ('ok', 'denied')),
+            hits INTEGER NOT NULL DEFAULT 1,
+            first_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    # 列表（最新的在前）、合併（最近 5 分鐘內）、清除（180 天前）都是照時間找。
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log (last_at DESC)"
     )
 
 

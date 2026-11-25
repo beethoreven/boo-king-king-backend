@@ -31,7 +31,7 @@ from auth_utils import guard, profile, sessions, whitelist  # noqa: E402
 from auth_utils.decorators import admin_display_name, require_auth, require_role  # noqa: E402
 from auth_utils.google_auth import extract_bearer_token, verify_google_id_token  # noqa: E402
 from auth_utils.user_status import effective_status_sql  # noqa: E402
-from admin_utils import bookings_admin, cover_image, mmg_admin, users_admin  # noqa: E402
+from admin_utils import audit, bookings_admin, cover_image, mmg_admin, users_admin  # noqa: E402
 import jobs  # noqa: E402
 from db import bookings as bookings_db
 from db import busy as busy_db  # noqa: E402
@@ -346,6 +346,14 @@ def _record_bad_request(user: dict, message: str) -> None:
                 conn.commit()
     except Exception:  # noqa: BLE001 - 觀測失敗不該影響主要流程
         pass
+
+
+def _audit(cur, action: str, target=None) -> None:
+    """記一筆目前登入者成功做完的管理操作，跟操作本身同一個交易。
+
+    ★ 放在所有可能提早回錯誤的檢查之後、commit 之前（理由見 admin_utils/audit.py）。
+    """
+    audit.record(cur, g.user["id"], action, target)
 
 
 def _revoke_if_banned(cur, user_id: int, email: str, before_status: str | None) -> None:
@@ -991,7 +999,7 @@ def delete_profile():
 
 
 @app.get("/api/admin/ping")
-@require_role(1)
+@require_role(1, action="admin.ping")
 def admin_ping():
     """僅管理員。用來驗證階層式權限判斷。"""
     return jsonify({"status": "ok", "as": g.user["email"]})
@@ -1514,7 +1522,7 @@ def _parse_filters(args) -> dict:
 
 
 @app.get("/api/gm/dashboard")
-@require_role(2)
+@require_role(2, action="gm.view")
 def gm_dashboard_route():
     """主持人介面初次載入：三個頁籤各第一頁，一次拿完。
 
@@ -1527,7 +1535,7 @@ def gm_dashboard_route():
 
 
 @app.get("/api/gm/tab/<tab>")
-@require_role(2)
+@require_role(2, action="gm.view")
 def gm_tab_route(tab: str):
     """單一頁籤的一頁資料。翻頁（start）與篩選都在這裡。
 
@@ -1561,7 +1569,7 @@ def gm_tab_route(tab: str):
 
 
 @app.get("/api/gm/month/<ym>")
-@require_role(2)
+@require_role(2, action="gm.view")
 def gm_month_route(ym: str):
     """這個月每一天指定到我的場次分類，依開始時間排序，不含已取消。"""
     try:
@@ -1575,7 +1583,7 @@ def gm_month_route(ym: str):
 
 
 @app.get("/api/gm/date/<d>")
-@require_role(2)
+@require_role(2, action="gm.view")
 def gm_date_route(d: str):
     """那一天指定到我的場次，含已取消。"""
     try:
@@ -1613,7 +1621,7 @@ def _parse_busy_date(raw: str):
 
 
 @app.get("/api/admin/busy/<ym>")
-@require_role(1)
+@require_role(1, action="busy.view")
 def admin_busy_month(ym: str):
     """這個月的店家忙碌日，給場次行事曆把格子塗灰。"""
     try:
@@ -1627,7 +1635,7 @@ def admin_busy_month(ym: str):
 
 
 @app.get("/api/admin/busy/check")
-@require_role(1)
+@require_role(1, action="busy.view")
 def admin_busy_check():
     """某一天是不是忙碌日、指定的主持人裡有誰那天忙碌。
 
@@ -1667,7 +1675,7 @@ def admin_busy_check():
 
 
 @app.post("/api/admin/busy")
-@require_role(1)
+@require_role(1, action="busy.set")
 def admin_busy_set():
     """把某一天設成店家忙碌日。
 
@@ -1689,6 +1697,7 @@ def admin_busy_set():
                 if sessions:
                     outbox = [notify_events.on_busy_day_set(
                         cur, d, sessions, actor_id=g.user["id"])]
+                _audit(cur, "busy.set", d)
             conn.commit()
     # 忙碌日會改變「哪些時段訂得到」，而 /slot 的回應有快取。
     slot_cache.clear()
@@ -1697,7 +1706,7 @@ def admin_busy_set():
 
 
 @app.delete("/api/admin/busy/<d>")
-@require_role(1)
+@require_role(1, action="busy.clear")
 def admin_busy_clear(d: str):
     try:
         day = _parse_busy_date(d)
@@ -1706,13 +1715,15 @@ def admin_busy_clear(d: str):
     with pool.connection() as conn:
         with conn.cursor() as cur:
             removed = busy_db.remove(cur, busy_db.STORE, None, day)
+            if removed:
+                _audit(cur, "busy.clear", day)
             conn.commit()
     slot_cache.clear()
     return jsonify({"date": day.isoformat(), "removed": removed})
 
 
 @app.get("/api/gm/busy/<ym>")
-@require_role(2)
+@require_role(2, action="gm.view")
 def gm_busy_month(ym: str):
     """這個月**自己的**忙碌日。看不到別人的——那不是他的事。"""
     try:
@@ -1727,7 +1738,7 @@ def gm_busy_month(ym: str):
 
 
 @app.post("/api/gm/busy")
-@require_role(2)
+@require_role(2, action="gm.busy")
 def gm_busy_set():
     """主持人把某一天標成自己的忙碌日。
 
@@ -1747,7 +1758,7 @@ def gm_busy_set():
 
 
 @app.delete("/api/gm/busy/<d>")
-@require_role(2)
+@require_role(2, action="gm.busy")
 def gm_busy_clear(d: str):
     try:
         day = _parse_busy_date(d)
@@ -1781,6 +1792,10 @@ def booking_detail_route(booking_id: int):
     ★ 守衛從 require_role(2) 換成 require_auth，判斷改在函式內做——
       因為現在的規則不是「某個等級以上」，而是「管理員、或跟這一筆有
       關係的人」。用 require_role 表達不出後者。
+
+    ★ 讀不到的話記一筆「被拒」（見 admin_utils/audit.py）：這支回的是預訂者的
+      聯絡方式，換著編號一筆一筆試正是要被看見的事。記錄要等連線還回去之後才做，
+      同時持有兩條連線的問題見 audit.record_denied。
     """
     with pool.connection() as conn:
         with conn.cursor() as cur:
@@ -1809,15 +1824,17 @@ def booking_detail_route(booking_id: int):
                 or g.user["id"] in gm_ids            # 被指定的主持人
                 or g.user["id"] == row[21]             # 這筆預約的預訂者
             )
-            if not allowed:
-                return jsonify({"error": "只能查看自己的場次"}), 403
 
             # 把有指派的主持人名字一次查出來，避免四次單筆查詢
             present = [h for h in gm_ids if h is not None]
             names = {}
-            if present:
+            if allowed and present:
                 cur.execute("SELECT id, name FROM users WHERE id = ANY(%s)", (present,))
                 names = dict(cur.fetchall())
+
+    if not allowed:
+        audit.record_denied(g.user["id"], "booking.view", booking_id)
+        return jsonify({"error": "只能查看自己的場次"}), 403
 
     confirmed = list(row[4:8])
     role_names = list(row[8:12])
@@ -1849,7 +1866,7 @@ def booking_detail_route(booking_id: int):
 
 
 @app.get("/api/bookings/<int:booking_id>/conflicts")
-@require_role(2)
+@require_role(2, action="booking.view")
 def booking_conflicts_route(booking_id: int):
     """這筆預約的主持人，有沒有人已經被別的已成立場次佔住。
 
@@ -1870,23 +1887,25 @@ def booking_conflicts_route(booking_id: int):
     ★ 跟 /detail 一樣限定「自己被指定的場」。這支回傳的是別人的場次
       名稱、日期時間，以及哪幾位主持人被佔住——把 id 換個數字就能一筆
       一筆問出全店的排班。畫面只會帶主持人到自己的場，但畫面帶不到的
-      地方不代表到不了。
+      地方不代表到不了。讀不到的話記一筆「被拒」，理由同 /detail。
     """
     with pool.connection() as conn:
         with conn.cursor() as cur:
             booking = bookings_db.get_booking(cur, booking_id)
             if booking is None:
                 return jsonify({"error": "找不到這筆預約"}), 404
-            if g.user["role"] > 1 and not _is_assigned_gm(booking, g.user["id"]):
-                return jsonify({"error": "只能查看自己被指定的場次"}), 403
-            result = bookings_db.find_conflicts(cur, booking_id)
+            allowed = g.user["role"] <= 1 or _is_assigned_gm(booking, g.user["id"])
+            result = bookings_db.find_conflicts(cur, booking_id) if allowed else None
+    if not allowed:
+        audit.record_denied(g.user["id"], "booking.view", booking_id)
+        return jsonify({"error": "只能查看自己被指定的場次"}), 403
     for c in result["gms"]:
         c["is_me"] = c["gm_id"] == g.user["id"]
     return jsonify(result)
 
 
 @app.post("/api/bookings/<int:booking_id>/confirm")
-@require_role(2)
+@require_role(2, action="booking.gm_confirm")
 def confirm_booking_route(booking_id: int):
     """主持人確認自己在這場的指定。
 
@@ -1903,6 +1922,7 @@ def confirm_booking_route(booking_id: int):
                 conn.rollback()
                 return jsonify({"error": str(exc)}), 409
             outbox = notify_events.on_booking_change(cur, before, updated, actor_id=g.user["id"])
+            _audit(cur, "booking.gm_confirm", booking_id)
             conn.commit()
     notify_events.send(outbox)
     return jsonify(updated)
@@ -1941,7 +1961,7 @@ def _admin_write(fn):
 
 
 @app.post("/api/admin/bookings/tidy")
-@require_role(1)
+@require_role(1, action="booking.tidy")
 def admin_tidy_bookings():
     """管理員手動的「場次整理」。
 
@@ -1951,13 +1971,21 @@ def admin_tidy_bookings():
 
     跟排程那支分開路由而不是加個參數：這支的授權方式不同（管理員登入
     session，不是 JOB_TOKEN），混在一起會讓「誰能觸發什麼」變得不明顯。
+
+    ★ 操作紀錄先寫、整理後跑。整理本身是好幾個各自獨立的交易（見 jobs.py），
+      沒辦法跟紀錄放進同一個；先寫的話，紀錄寫不進去整理就不會跑，不會有
+      「做了卻沒記到」的情況。紀錄的意思是「誰按了整理」，各步驟的結果看回應。
     """
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            _audit(cur, "booking.tidy")
+            conn.commit()
     result = jobs.run_full(pool)
     return jsonify(result), (500 if result.get("errors") else 200)
 
 
 @app.get("/api/admin/abuse")
-@require_role(1)
+@require_role(1, action="abuse.view")
 def admin_abuse_log():
     """異常請求紀錄。不帶 user_id 就是全站最近的。
 
@@ -1995,7 +2023,7 @@ def admin_abuse_log():
 
 
 @app.delete("/api/admin/abuse")
-@require_role(1)
+@require_role(1, action="abuse.clear")
 def admin_clear_abuse_log():
     """清除紀錄。帶 user_id 就只清那個人的。
 
@@ -2010,14 +2038,39 @@ def admin_clear_abuse_log():
     with pool.connection() as conn:
         with conn.cursor() as cur:
             removed = guard.clear_log(cur, user_id=user_id)
+            # 異常紀錄可以刪，但「誰刪了」要留在刪不掉的那一張（見 admin_utils/audit.py）。
+            if removed and user_id:
+                _audit(cur, "abuse.clear", user_id)
+            elif removed:
+                _audit(cur, "abuse.clear_all")
             conn.commit()
     if user_id:
         guard.reset_rate(user_id)
     return jsonify({"removed": removed})
 
 
+@app.get("/api/admin/audit")
+@require_role(1, action="audit.view")
+def admin_audit_log():
+    """管理操作紀錄，最新的在前，一次 50 筆。
+
+    ★ 只有這一支讀，沒有刪改的路——這是刻意的，理由見 admin_utils/audit.py。
+    """
+    try:
+        start = int(request.args.get("start", 1))
+    except ValueError:
+        return bad_request("start 必須是數字")
+    if start < 1:
+        return bad_request("start 必須大於 0")
+
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            data = audit.list_page(cur, start=start)
+    return jsonify({**data, "retention_days": audit.RETENTION_DAYS})
+
+
 @app.get("/api/admin/mmg")
-@require_role(1)
+@require_role(1, action="mmg.view")
 def admin_list_mmg():
     """全部劇本，含停用的。同時附上可指派的主持人名單，讓前端的
     「新增主持人」下拉選單不用另外打一支 API。"""
@@ -2044,29 +2097,36 @@ def admin_list_mmg():
 
 
 @app.put("/api/admin/mmg/<int:mmg_id>")
-@require_role(1)
+@require_role(1, action="mmg.update")
 @_admin_write
 def admin_update_mmg(cur, body, mmg_id: int):
     # 名稱、價錢、上下架都會出現在公開的簡介頁上（見 intro_public.invalidate）。
     # commit 之後才清（_admin_write 的 after_commit），理由見那裡。
     g.after_commit.append(intro_public.invalidate)
+    before = mmg_admin.get(cur, mmg_id)
     changed = mmg_admin.update(cur, mmg_id, body)
-    changed = _save_schedule(cur, mmg_id, body) or changed
+    schedule_changed = _save_schedule(cur, mmg_id, body)
+    changed = schedule_changed or changed
     # ★ 一定排在兩個寫入都做完之後：價格與排期是同一次存檔，要看的是
     #   合併後的結果（理由見 check_deposit_coverage）。擋下來的話
     #   _admin_write 會把整個交易 rollback，兩邊都不會寫進去。
     bookings_db.check_deposit_coverage(cur, mmg_id)
+    # 操作紀錄排在所有檢查之後：被擋下的存檔不留紀錄（理由見 admin_utils/audit.py）。
+    for action in audit.mmg_changes(before, mmg_admin.get(cur, mmg_id),
+                                    schedule_changed=schedule_changed):
+        _audit(cur, action, mmg_id)
     return jsonify({"changed": changed, "item": _mmg_with_schedule(cur, mmg_id)})
 
 
 @app.post("/api/admin/mmg")
-@require_role(1)
+@require_role(1, action="mmg.create")
 @_admin_write
 def admin_create_mmg(cur, body):
     g.after_commit.append(intro_public.invalidate)   # 同上：「找不到這齣」的結果也有快取
     new_id = mmg_admin.create(cur, body)
     _save_schedule(cur, new_id, body)
     bookings_db.check_deposit_coverage(cur, new_id)  # 同上
+    _audit(cur, "mmg.create", new_id)
     return jsonify(_mmg_with_schedule(cur, new_id)), 201
 
 
@@ -2185,7 +2245,7 @@ def public_intro_character_image(mmg_id: int, character_id: int, version: int):
 
 
 @app.get("/api/admin/mmg/<int:mmg_id>/intro")
-@require_role(1)
+@require_role(1, action="mmg.view")
 def admin_get_intro(mmg_id: int):
     """編輯頁用：下架的也給，另外附上 public（現在公開了沒有）。"""
     with pool.connection() as conn:
@@ -2197,7 +2257,7 @@ def admin_get_intro(mmg_id: int):
 
 
 @app.put("/api/admin/mmg/<int:mmg_id>/intro")
-@require_role(1)
+@require_role(1, action="mmg.intro")
 def admin_update_intro(mmg_id: int):
     """存劇本簡介、角色、老闆的話、類型標籤（整份覆蓋）。"""
     body = request.get_json(silent=True) or {}
@@ -2211,13 +2271,14 @@ def admin_update_intro(mmg_id: int):
             if not found:
                 return jsonify({"error": "找不到這個劇本"}), 404
             item = intro_db.get_for_admin(cur, mmg_id)
+            _audit(cur, "mmg.intro", mmg_id)
             conn.commit()
     intro_public.invalidate()
     return jsonify(item)
 
 
 @app.put("/api/admin/mmg/<int:mmg_id>/cover")
-@require_role(1)
+@require_role(1, action="mmg.image")
 def admin_upload_cover(mmg_id: int):
     """上傳封面圖：請求本體就是圖片檔。轉成 WebP 存（見 admin_utils/cover_image.py）。
 
@@ -2235,26 +2296,28 @@ def admin_upload_cover(mmg_id: int):
             if version is None:
                 return jsonify({"error": "找不到這個劇本"}), 404
             item = intro_db.get_for_admin(cur, mmg_id)
+            _audit(cur, "mmg.image", mmg_id)
             conn.commit()
     intro_public.invalidate()
     return jsonify(item)
 
 
 @app.delete("/api/admin/mmg/<int:mmg_id>/cover")
-@require_role(1)
+@require_role(1, action="mmg.image")
 def admin_delete_cover(mmg_id: int):
     with pool.connection() as conn:
         with conn.cursor() as cur:
             if intro_db.set_cover(cur, mmg_id, None) is None:
                 return jsonify({"error": "找不到這個劇本"}), 404
             item = intro_db.get_for_admin(cur, mmg_id)
+            _audit(cur, "mmg.image", mmg_id)
             conn.commit()
     intro_public.invalidate()
     return jsonify(item)
 
 
 @app.post("/api/admin/mmg/<int:mmg_id>/characters")
-@require_role(1)
+@require_role(1, action="mmg.intro")
 def admin_create_character(mmg_id: int):
     """單獨新增一個角色（見 db/intro.create_character）。回 {"id": 新角色, "intro": 整份簡介}。
 
@@ -2273,13 +2336,14 @@ def admin_create_character(mmg_id: int):
             if cid is None:
                 return jsonify({"error": "找不到這個劇本"}), 404
             item = intro_db.get_for_admin(cur, mmg_id)
+            _audit(cur, "mmg.intro", mmg_id)
             conn.commit()
     intro_public.invalidate()
     return jsonify({"id": cid, "intro": item})
 
 
 @app.put("/api/admin/mmg/<int:mmg_id>/characters/<int:character_id>/image")
-@require_role(1)
+@require_role(1, action="mmg.image")
 def admin_upload_character_image(mmg_id: int, character_id: int):
     """上傳角色圖：做法同封面（admin_upload_cover），只是縮得比較小。
 
@@ -2295,7 +2359,7 @@ def admin_upload_character_image(mmg_id: int, character_id: int):
 
 
 @app.delete("/api/admin/mmg/<int:mmg_id>/characters/<int:character_id>/image")
-@require_role(1)
+@require_role(1, action="mmg.image")
 def admin_delete_character_image(mmg_id: int, character_id: int):
     return _set_character_image(mmg_id, character_id, None)
 
@@ -2306,13 +2370,14 @@ def _set_character_image(mmg_id: int, character_id: int, webp: bytes | None):
             if not intro_db.set_character_image(cur, mmg_id, character_id, webp):
                 return jsonify({"error": "找不到這個角色"}), 404
             item = intro_db.get_for_admin(cur, mmg_id)
+            _audit(cur, "mmg.image", mmg_id)
             conn.commit()
     intro_public.invalidate()
     return jsonify(item)
 
 
 @app.get("/api/admin/mmg/<int:mmg_id>/characters/<int:character_id>/<int:version>.webp")
-@require_role(1)
+@require_role(1, action="mmg.view")
 def admin_intro_character_image(mmg_id: int, character_id: int, version: int):
     """編輯頁預覽用（同 admin_intro_cover）。"""
     with pool.connection() as conn:
@@ -2326,7 +2391,7 @@ def admin_intro_character_image(mmg_id: int, character_id: int, version: int):
 
 
 @app.get("/api/admin/mmg/<int:mmg_id>/cover/<int:version>.webp")
-@require_role(1)
+@require_role(1, action="mmg.view")
 def admin_intro_cover(mmg_id: int, version: int):
     """編輯頁預覽用：下架的也給。前端用帶登入憑證的 fetch 拿，不是 <img src>。"""
     with pool.connection() as conn:
@@ -2371,7 +2436,7 @@ def _mmg_with_schedule(cur, mmg_id: int) -> dict:
 
 
 @app.get("/api/admin/users")
-@require_role(1)
+@require_role(1, action="user.view")
 def admin_list_users():
     """使用者清單，順便把角色清單一起回。
 
@@ -2392,15 +2457,19 @@ def admin_list_users():
 
 
 @app.put("/api/admin/users/<int:user_id>")
-@require_role(1)
+@require_role(1, action="user.update")
 @_admin_write
 def admin_update_user(cur, body, user_id: int):
+    before = users_admin.get(cur, user_id)
     changed = users_admin.update(cur, user_id, body)
-    return jsonify({"changed": changed, "item": users_admin.get(cur, user_id)})
+    after = users_admin.get(cur, user_id)
+    for action in audit.user_changes(before, after):
+        _audit(cur, action, user_id)
+    return jsonify({"changed": changed, "item": after})
 
 
 @app.get("/api/admin/users/<int:user_id>/future-bookings")
-@require_role(1)
+@require_role(1, action="user.view")
 def admin_user_future_bookings(user_id: int):
     """停用或停權之前，這個人還有哪些沒開演的場次（主持的、預訂的分開）。"""
     with pool.connection() as conn:
@@ -2409,7 +2478,7 @@ def admin_user_future_bookings(user_id: int):
 
 
 @app.get("/api/admin/mmg/<int:mmg_id>/future-bookings")
-@require_role(1)
+@require_role(1, action="mmg.view")
 def admin_mmg_future_bookings(mmg_id: int):
     """下架之前，這齣戲還有哪些沒開演的場次。"""
     with pool.connection() as conn:
@@ -2418,7 +2487,7 @@ def admin_mmg_future_bookings(mmg_id: int):
 
 
 @app.get("/api/admin/bookings/<int:booking_id>/revive")
-@require_role(1)
+@require_role(1, action="booking.view")
 def admin_booking_revive_preview(booking_id: int):
     """把已取消的預約改回來之前：它會排第幾、誰會往後移、這個時段有沒有已成立的。"""
     with pool.connection() as conn:
@@ -2430,15 +2499,16 @@ def admin_booking_revive_preview(booking_id: int):
 
 
 @app.post("/api/admin/users")
-@require_role(1)
+@require_role(1, action="user.create")
 @_admin_write
 def admin_create_user(cur, body):
     new_id = users_admin.create(cur, body)
+    _audit(cur, "user.create", new_id)
     return jsonify(users_admin.get(cur, new_id)), 201
 
 
 @app.get("/api/admin/bookings")
-@require_role(1)
+@require_role(1, action="booking.view")
 def admin_bookings_overview():
     """初次載入：這家店到得了的每一個子頁籤各第一頁（不是固定五個，
     見 db/bookings.reachable_tabs）。翻頁與篩選走 /tab/<tab>。"""
@@ -2451,7 +2521,7 @@ def admin_bookings_overview():
 
 
 @app.get("/api/admin/bookings/tab/<tab>")
-@require_role(1)
+@require_role(1, action="booking.view")
 def admin_bookings_tab(tab: str):
     try:
         start = int(request.args.get("start", 1))
@@ -2480,7 +2550,7 @@ def admin_bookings_tab(tab: str):
 
 
 @app.get("/api/admin/bookings/month/<ym>")
-@require_role(1)
+@require_role(1, action="booking.view")
 def admin_bookings_month(ym: str):
     """全站這個月每一天有哪些場次的狀態，依開始時間排序，不含已取消。"""
     try:
@@ -2494,7 +2564,7 @@ def admin_bookings_month(ym: str):
 
 
 @app.get("/api/admin/bookings/date/<d>")
-@require_role(1)
+@require_role(1, action="booking.view")
 def admin_bookings_date(d: str):
     """全站那一天的場次，含已取消。形狀與子頁籤清單完全相同。"""
     try:
@@ -2514,7 +2584,7 @@ def admin_bookings_date(d: str):
 
 
 @app.post("/api/admin/bookings")
-@require_role(1)
+@require_role(1, action="booking.create")
 @_admin_write
 def admin_create_booking(cur, body):
     """管理員手動建立場次。日期時間在這裡就解析成 date/time 物件，
@@ -2528,11 +2598,12 @@ def admin_create_booking(cur, body):
     # 「那天是不是忙碌日」，不是忙碌日就回空清單。
     g.outbox += notify_events.on_busy_day_booking(
         cur, None, created, actor_id=g.user["id"]) or []
+    _audit(cur, "booking.create", new_id)
     return jsonify(created), 201
 
 
 @app.put("/api/admin/bookings/<int:booking_id>")
-@require_role(1)
+@require_role(1, action="booking.update")
 @_admin_write
 def admin_update_booking(cur, body, booking_id: int):
     data = dict(body)
@@ -2553,6 +2624,8 @@ def admin_update_booking(cur, body, booking_id: int):
     # 不會觸發——判斷在 on_busy_day_booking 裡。
     g.outbox += notify_events.on_busy_day_booking(
         cur, before, after, actor_id=g.user["id"]) or []
+    for action in audit.booking_changes(before, after, changed=changed):
+        _audit(cur, action, booking_id)
     return jsonify({"changed": changed, "item": after})
 
 

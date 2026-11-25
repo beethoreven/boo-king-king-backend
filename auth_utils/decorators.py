@@ -14,6 +14,7 @@ from functools import wraps
 from flask import g, jsonify, request
 
 import tenancy
+from admin_utils import audit
 from auth_utils import guard, ip_guard, whitelist
 from auth_utils.google_auth import extract_bearer_token
 from auth_utils.user_status import active_sql
@@ -210,15 +211,22 @@ def require_auth(fn):
     return wrapper
 
 
-def require_role(minimum: int):
+def require_role(minimum: int, *, action: str):
     """需要至少某個等級的權限。
 
     權限是階層，數字越小越高（1 管理員 ⊃ 2 主持人 ⊃ 3 一般玩家），
     所以比較用 `<=`。寫成 `==` 會把管理員擋在主持人的功能外面。
 
-        @require_role(2)   # 主持人以上（含管理員）
-        @require_role(1)   # 僅管理員
+        @require_role(2, action="gm.view")       # 主持人以上（含管理員）
+        @require_role(1, action="user.update")   # 僅管理員
+
+    action 是這組路由在操作紀錄裡的動作代碼（admin_utils/audit.py 的 ACTIONS）。
+    權限不足時在這裡記一筆「被拒」：那個請求走不到路由，別的地方記不到。
+
+    ★ action 是必填、沒有預設值：新增一支受保護的路由時忘了給，import 就會失敗，
+      而不是悄悄少了紀錄。代碼打錯字也一樣，在這裡就檢查。
     """
+    audit.check_action(action)
 
     def decorator(fn):
         @wraps(fn)
@@ -227,10 +235,14 @@ def require_role(minimum: int):
             if error:
                 return error
             if user["role"] > minimum:
+                # _authenticate 用完的連線已經還了，這裡另開一條不會同時持有兩條。
+                audit.record_denied(user["id"], action, audit.target_from_url(request.view_args))
                 return jsonify({"error": "權限不足"}), 403
             g.user = user
             return fn(*args, **kwargs)
 
+        # 測試用來確認每一支 /api/admin/、/api/gm/ 路由都經過這一關。
+        wrapper.audit_action = action
         return wrapper
 
     return decorator

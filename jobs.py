@@ -15,7 +15,7 @@
 
 ## 出錯了會怎樣
 
-三支各自跑在自己的交易裡。一支炸了不會把其他已經做完的事回捲，下一次
+每一支各自跑在自己的交易裡。一支炸了不會把其他已經做完的事回捲，下一次
 重跑會把剩下的補完，不需要人工介入。
 
 整體回 500 的話 cron-job.org 會依它自己的設定重試；因為重跑安全，重試
@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+from admin_utils import audit
 from auth_utils import guard, sessions
 from db import bookings as bookings_db
 from db import intro as intro_db
@@ -39,7 +40,7 @@ def _count_listing(cur) -> int:
 
 
 def run_batch(pool, *, lookback_days) -> dict:
-    """跑完三件事，回報各做了幾筆。
+    """把下面 steps 裡的每一件跑完，回報各做了幾筆。
 
     lookback_days 只影響「把已成立的場次轉成 ended」那一支：
       2    —— 每日排程用。遊戲可能跨一個夜但不會跨兩個，兩天足夠。
@@ -47,8 +48,8 @@ def run_batch(pool, *, lookback_days) -> dict:
 
     另外兩支本來就是「日期已經過去」「建立超過 N 天」，沒有窗口的概念。
 
-    刻意分成三個交易而不是包在一起：它們處理的是不相干的三群資料，
-    一支失敗沒有理由把另外兩支已經正確完成的工作一起丟掉。
+    刻意每一件各自一個交易而不是包在一起：它們處理的是不相干的幾群資料，
+    一支失敗沒有理由把其他已經正確完成的工作一起丟掉。
     """
     result: dict = {}
     errors: list[str] = []
@@ -61,6 +62,8 @@ def run_batch(pool, *, lookback_days) -> dict:
         # 這一步只是讓資料庫裡的狀態欄跟事實一致，晚幾小時沒有差別——
         # 那正是不需要每分鐘排程的原因，見 db/listing.py。
         ("listing", lambda cur: _count_listing(cur)),
+        # 管理操作紀錄超過保留天數的刪掉（見 admin_utils/audit.py）。
+        ("audit_purged", audit.purge),
     )
     for key, fn in steps:
         try:
