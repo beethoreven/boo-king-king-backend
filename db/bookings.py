@@ -1037,6 +1037,18 @@ def derive_status(cur, *, pending: int) -> str:
     return "gm_reviewed" if functions.deposit_required(cur) else "booked"
 
 
+# 只給店家（管理員、被指定的主持人）看的欄位。note 是管理員在後台填的內部備註：
+# 玩家下單時不會寫這一欄（見 create_booking），內容也可能是只給店家看的事。
+# 回給玩家本人的資料一律拿掉——頁籤清單與行事曆走 _PLAYER_SELECT（根本不撈），
+# 送出預約的回應走 for_player，預約細節由 app.py 的 booking_detail_route 自己判斷。
+STAFF_ONLY_FIELDS = ("note",)
+
+
+def for_player(booking: dict) -> dict:
+    """get_booking 的結果裡，玩家本人看得到的部分（拿掉 STAFF_ONLY_FIELDS）。"""
+    return {k: v for k, v in booking.items() if k not in STAFF_ONLY_FIELDS}
+
+
 def get_booking(cur, booking_id: int) -> dict | None:
     """單筆預約的完整資料，含玩家與劇本名稱。
 
@@ -1168,9 +1180,12 @@ _PLAYER_DESC_TABS = ("ended", "cancelled")
 #
 # {where} 由呼叫端填自己的條件（頁籤是狀態、行事曆是日期），{order} 填排序。
 # booking_cost 是這一筆該收的訂金，依場次類型取——見 DUE_SQL。
+#
+# ★ 刻意不撈 b.note：那是管理員的內部備註（見 STAFF_ONLY_FIELDS），這兩個
+#   畫面是給預訂者本人看的。
 _PLAYER_SELECT = f"""
         SELECT b.id, m.name, m.url, b.session_date, b.session_time, b.status,
-               b.deposit, {DUE_SQL}, b.note,
+               b.deposit, {DUE_SQL},
                CASE WHEN b.status = 'cancelled' THEN NULL ELSE (
                    SELECT COUNT(*) + 1 FROM booking_record x
                     WHERE x.mmg_id = b.mmg_id
@@ -1199,14 +1214,13 @@ def _player_item(r):
         "id": r[0], "mmg_name": r[1], "mmg_url": r[2],
         "session_date": r[3].isoformat(), "session_time": r[4].strftime("%H:%M"),
         "status": r[5], "status_label": PLAYER_TABS.get(r[5], r[5]),
-        "deposit": r[6], "booking_cost": r[7], "note": r[8],
-        "position": r[9],
-        "gm_names": [n for n in r[10:14] if n],
+        "deposit": r[6], "booking_cost": r[7],
+        "position": r[8],
+        "gm_names": [n for n in r[9:13] if n],
         # 前端決定要不要顯示「第 N 序位」用的：容量 1 的時段沒有排隊，
-        # 講序位只會讓人以為後面還有第 2、第 3。放在最後一欄，
-        # 不動任何既有欄位的位置索引。
-        "waitlist_limit": r[14],
-        "day_type": r[15],
+        # 講序位只會讓人以為後面還有第 2、第 3。
+        "waitlist_limit": r[13],
+        "day_type": r[14],
     }
 
 

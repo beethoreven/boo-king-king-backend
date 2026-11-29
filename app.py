@@ -1346,8 +1346,10 @@ def create_booking_route():
             conn.commit()
     notify_events.send(outbox)
 
+    # ★ 回給玩家的版本拿掉管理員的內部備註：重送同一個 request_id 時回的是已經
+    #   存在的那一筆，管理員可能已經在上面寫了備註（見 bookings_db.STAFF_ONLY_FIELDS）。
     return jsonify({
-        **booking,
+        **bookings_db.for_player(booking),
         "position": result.position,
         "is_first": result.is_first,
         "label": result.label,
@@ -1796,6 +1798,9 @@ def booking_detail_route(booking_id: int):
     ★ 讀不到的話記一筆「被拒」（見 admin_utils/audit.py）：這支回的是預訂者的
       聯絡方式，換著編號一筆一筆試正是要被看見的事。記錄要等連線還回去之後才做，
       同時持有兩條連線的問題見 audit.record_denied。
+
+    ★ note 是管理員的內部備註，只回給管理員與被指定的主持人；預訂者本人看自己
+      那一筆時沒有這一欄（見 bookings_db.STAFF_ONLY_FIELDS）。
     """
     with pool.connection() as conn:
         with conn.cursor() as cur:
@@ -1819,11 +1824,11 @@ def booking_detail_route(booking_id: int):
                 return jsonify({"error": "找不到這筆預約"}), 404
 
             gm_ids = list(row[0:4])
-            allowed = (
+            staff = (
                 g.user["role"] <= 1                    # 管理員
-                or g.user["id"] in gm_ids            # 被指定的主持人
-                or g.user["id"] == row[21]             # 這筆預約的預訂者
+                or g.user["id"] in gm_ids              # 被指定的主持人
             )
+            allowed = staff or g.user["id"] == row[21]  # 或這筆預約的預訂者
 
             # 把有指派的主持人名字一次查出來，避免四次單筆查詢
             present = [h for h in gm_ids if h is not None]
@@ -1838,14 +1843,13 @@ def booking_detail_route(booking_id: int):
 
     confirmed = list(row[4:8])
     role_names = list(row[8:12])
-    return jsonify({
+    detail = {
         "id": booking_id,
         "mmg_name": row[16],
         "session_date": row[17].isoformat(),
         "session_time": row[18].strftime("%H:%M"),
         "status": row[19],
         "status_label": bookings_db.STATUS_LABEL.get(row[19], row[19]),
-        "note": row[20],
         "player": {
             "name": row[12], "email": row[13],
             "line_id": row[14], "phone": row[15],
@@ -1862,7 +1866,10 @@ def booking_detail_route(booking_id: int):
             for i in range(4)
             if role_names[i] is not None
         ],
-    })
+    }
+    if staff:
+        detail["note"] = row[20]
+    return jsonify(detail)
 
 
 @app.get("/api/bookings/<int:booking_id>/conflicts")
