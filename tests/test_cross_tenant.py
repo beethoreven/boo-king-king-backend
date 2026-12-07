@@ -160,7 +160,7 @@ def test_settings_and_functions_are_read_per_store(app_module):
 
 
 def test_mail_carries_its_store_and_sender(app_module, tokens):
-    # tokens：種好兩家店的資料，包括必填的 site_url、sender_email——沒填的店家 build 會擋下。
+    # tokens：種好兩家店的資料，包括必填的 settings——沒填的店家 build 會擋下。
     import notifications
     import tenancy
     from db.connection import pool
@@ -170,8 +170,7 @@ def test_mail_carries_its_store_and_sender(app_module, tokens):
             key = next(k for k, t in notifications.templates(cur).items() if t["enabled"])
             msg = notifications.build(cur, key, [{"email": "to@shop.test"}], {})
             assert msg.tenant == store
-            # 寄件人名稱沒設時退回店名（見 notifications.build）。
-            assert msg.sender["name"] in (site, notifications.settings(cur).get("sender_name"))
+            assert msg.sender == {"email": f"noreply@{store}.test", "name": f"{site}通知"}
 
 
 def test_schema_was_built_in_every_store(pg_cluster, app_module):

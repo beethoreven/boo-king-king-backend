@@ -189,7 +189,9 @@ def _seed(store: str, url: str, *, users, sessions, mmg_name, site_name, gm_mode
             cur.execute("INSERT INTO mmg (name) VALUES (%s)", (mmg_name,))
         cur.execute("UPDATE settings SET value = %s WHERE key = 'site_name'", (site_name,))
         # 必填設定（notifications.REQUIRED_SETTINGS）沒有預設值，不填的話這家店一封信都不寄。
+        # 寄件人名稱刻意跟店名不同，測試才分得出寄件人名稱是從哪一欄來的。
         cur.execute("UPDATE settings SET value = %s WHERE key = 'site_url'", (f"https://{store}.test",))
+        cur.execute("UPDATE settings SET value = %s WHERE key = 'sender_name'", (f"{site_name}通知",))
         cur.execute("UPDATE settings SET value = %s WHERE key = 'sender_email'", (f"noreply@{store}.test",))
         cur.execute("UPDATE functions SET value = %s WHERE key = 'gm_mode'", (gm_mode,))
         conn.commit()

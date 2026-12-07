@@ -117,10 +117,10 @@ def invalidate() -> None:
 
 
 # 每家店一定要自己填、沒有預設值的設定（見 db/schema.py 的 _ensure_settings）。
-# 缺任何一個，這家店的通知信一律不寄：site_url 是信裡按鈕的目標，sender_email
-# 是寄件人。用錯的值寄出去，信照樣送得到、Brevo 也不會報錯，只有收信的人會發現；
-# 不寄、而且說清楚缺什麼，才看得見。
-REQUIRED_SETTINGS = ("site_url", "sender_email")
+# 缺任何一個，這家店的通知信一律不寄：site_name 是信尾的店名，site_url 是信裡按鈕
+# 的目標，sender_name、sender_email 是寄件人的名稱與信箱。用錯的值寄出去，信照樣
+# 送得到、Brevo 也不會報錯，只有收信的人會發現；不寄、而且說清楚缺什麼，才看得見。
+REQUIRED_SETTINGS = ("site_name", "site_url", "sender_name", "sender_email")
 
 
 def missing_settings(values: dict) -> list[str]:
@@ -307,13 +307,11 @@ def build(cur, key: str, recipients: list[dict], values: dict) -> Message | None
     # 算在這裡而不是讓每個觸發點各自傳：build() 是每一封信都會經過的地方，
     # 所以 link 不可能漏掉。理由跟 default_templates._btn() 把警語綁在按鈕
     # 上是同一個——會漏掉而且漏了不會有人發現的事，要放在共用的那一層。
-    values["link"] = _button_link(values.get("site_url") or "", key)
+    # 必填設定上面確認過都有值，直接用，不另外準備退路。
+    values["link"] = _button_link(values["site_url"], key)
     return Message(
         to=[{"email": r["email"], "name": r.get("name") or r["email"]} for r in recipients],
-        sender={
-            "email": values.get("sender_email") or "",
-            "name": values.get("sender_name") or values.get("site_name") or "",
-        },
+        sender={"email": values["sender_email"], "name": values["sender_name"]},
         subject=render(tpl["subject"], values),
         html_body=render(tpl["body"], values, body=True),
         tenant=tenancy.current().id,
