@@ -744,6 +744,18 @@ def _ensure_users(cur) -> None:
         if col not in existing:
             cur.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
 
+    # ── 帳號建立時間（2026-12 加）──────────────────────────────
+    #
+    # created_at    這一列什麼時候建的。用來算「這家店最近一小時、一天新增了幾個帳號」，
+    #               見 auth_utils/whitelist.py 的 REGISTRATIONS_PER_HOUR。
+    #
+    # ★ 分兩步：先加沒有預設值的欄位，再設預設值。一步寫 DEFAULT NOW() 的話，既有的
+    #   帳號全部會被填上部署那一刻，部署後的一小時、一天裡看起來像是「剛註冊了一大批」，
+    #   新的人會被擋在註冊外面。既有帳號留 NULL（不知道什麼時候建的），不算進去。
+    if "created_at" not in existing:
+        cur.execute("ALTER TABLE users ADD COLUMN created_at TIMESTAMPTZ")
+        cur.execute("ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW()")
+
     # ── Google 帳號綁定（2026-12 加）──────────────────────────
     #
     # google_sub    這個帳號第一次登入時用的 Google 帳號編號（Google 給的 sub，

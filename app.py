@@ -977,6 +977,9 @@ def register():
             google_sub = sessions.pending_google_sub(cur, token)
             try:
                 user = whitelist.register_self(cur, email, body, google_sub=google_sub)
+            except whitelist.RegistrationsFull as exc:
+                conn.rollback()
+                return jsonify({"error": str(exc), "code": "registrations_full"}), 429
             except ValueError as exc:
                 conn.rollback()
                 return jsonify({"error": str(exc)}), 400

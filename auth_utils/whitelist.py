@@ -23,12 +23,15 @@
 from __future__ import annotations
 
 import enum
+import logging
 import os
 import threading
 import time
 
 import tenancy
 from auth_utils.user_status import effective_status_sql
+
+log = logging.getLogger(__name__)
 
 # 快取存活秒數。這個查詢會出現在每一個受保護的請求上，沒有快取的話
 # 每次請求都要多一次資料庫往返。30 秒是「撤銷權限多快生效」與
@@ -201,6 +204,46 @@ def bind_google_account(cur, user: dict, google_sub: str) -> Binding | None:
     return Binding.SAME if row[0] == google_sub else Binding.OTHER
 
 
+# ── 一家店新增帳號的總量上限 ─────────────────────────────────
+#
+# 任何有 Google 帳號的人都能自己註冊，每個帳號各有每分鐘 guard.RATE_LIMIT_PER_MINUTE 次
+# 的額度。同一個 IP 的總量有 ip_guard 擋，但換 IP（手機網路、VPN）一直開新帳號，每多
+# 一個帳號就多一份額度。這裡不看 IP，看的是這家店最近新增了幾個帳號：開帳號的速度
+# 有上限，額度就不能無限疊上去。
+#
+# 數字怎麼訂的：這是一家小店的預約系統，正常一天新增的玩家是個位數，開賣當天一小時
+# 湧進十幾個人就算很多了。超過上限的人看到「請稍後再試或聯絡店家」，不是永久被擋。
+#
+# ★ 數的是資料庫裡的 users.created_at，不是記憶體裡的計數：每個 worker、每次重啟都
+#   看得到同一個數字，而且自然是每家店一份（每家店自己的資料庫）。
+# ★ 管理員在後台新增的帳號也算在裡面（一樣有 created_at）。那種一次只加一兩個，
+#   影響不到上限。
+REGISTRATIONS_PER_HOUR = 30
+REGISTRATIONS_PER_DAY = 100
+
+
+class RegistrationsFull(Exception):
+    """這家店最近新增的帳號已經到上限。"""
+
+
+def _check_registration_budget(cur) -> None:
+    # 兩個人同時註冊時，各自數到 29 再各自寫進去就會超過。用交易層級的鎖排隊，
+    # commit 或 rollback 時自動放掉；只有註冊會拿這把鎖，不影響其他請求。
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('boo-king-king:register'))")
+    cur.execute(
+        "SELECT count(*) FILTER (WHERE created_at > NOW() - interval '1 hour'), "
+        "       count(*) FILTER (WHERE created_at > NOW() - interval '1 day') "
+        "  FROM users WHERE created_at > NOW() - interval '1 day'"
+    )
+    last_hour, last_day = cur.fetchone()
+    if last_hour >= REGISTRATIONS_PER_HOUR or last_day >= REGISTRATIONS_PER_DAY:
+        log.warning(
+            "註冊被擋：這家店最近一小時新增 %s 個、一天新增 %s 個帳號，到上限了",
+            last_hour, last_day,
+        )
+        raise RegistrationsFull("現在註冊的人太多，請過一陣子再試，或直接聯絡店家。")
+
+
 def register_self(cur, email: str, data: dict, *, google_sub: str | None = None) -> dict:
     """使用者自己填完聯絡資料、建立帳號。回傳新建的使用者。
 
@@ -226,6 +269,8 @@ def register_self(cur, email: str, data: dict, *, google_sub: str | None = None)
     row = cur.fetchone()
     if row is not None:
         raise ValueError("這個帳號已經註冊過了")
+
+    _check_registration_budget(cur)
 
     name = (data.get("name") or "").strip()
     line_id = (data.get("line_id") or "").strip()
