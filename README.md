@@ -214,7 +214,7 @@ cp .env.example .env
 
 - `VARIANT`：跟前端 `index.html` 的 `__BOO_KING_KING_VARIANT__` 一樣，否則前端會收到 404「找不到這家店」
 - `DATABASE_URL`：步驟 1 那個開發用資料庫的直連字串
-- `GOOGLE_CLIENT_ID`：跟前端用同一個
+- `GOOGLE_CLIENT_ID`：本機測試用的 Google 用戶端，跟前端網址 `?googleClientId=` 帶的是同一個（建法見 meta repo README 的 Part C「本機測試用的用戶端」）。不要用正式店家的用戶端，正式用戶端不列 localhost
 
 `ALLOWED_ORIGINS` 本機可以留空（會放行全部並印警告）；其他變數的說明寫在 `.env.example` 裡。
 
@@ -550,7 +550,7 @@ Locally, use the single-venue format and fill in at least:
 
 - `VARIANT`: the same as `__BOO_KING_KING_VARIANT__` in the frontend's `index.html`, or the frontend gets 404 "venue not found"
 - `DATABASE_URL`: the direct connection string of the development database from step 1
-- `GOOGLE_CLIENT_ID`: the same one the frontend uses
+- `GOOGLE_CLIENT_ID`: the local test Google client, the same one the frontend gets through `?googleClientId=` (see "The local test client" in Part C of the meta repo README). Not a live venue's client; live clients do not list localhost
 
 `ALLOWED_ORIGINS` can stay empty locally (every origin is allowed, with a warning); the other variables are explained in `.env.example`.
 
