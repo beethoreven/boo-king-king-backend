@@ -123,6 +123,16 @@ def delete_self(cur, user_id: int) -> int:
         "status = 'deleted' WHERE id = %s",
         (user_id,),
     )
+    # 店家人員綁定 LINE 用的編號（line_user_id）也清掉：留著的話，這個 LINE 帳號照樣收得到
+    # 推播。★ 只有開過 LINE 的店才有這一欄（見 db/schema.py 的 _ensure_line），所以看的是
+    #   「欄位在不在」，不是「現在開著沒」：開過又關掉的店，欄位跟值都還在，一樣要清。
+    cur.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = 'users' "
+        "AND column_name = 'line_user_id'"
+    )
+    if cur.fetchone() is not None:
+        cur.execute("UPDATE users SET line_user_id = NULL WHERE id = %s", (user_id,))
     if email:
         whitelist.invalidate(email)
     # 上面那句 UPDATE 把這個人未成立的場次全取消了，等於某些時段空出位子。

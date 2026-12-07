@@ -110,3 +110,36 @@ def test_expired_ban_counts_as_active_everywhere(app_module, tokens, pg_cluster)
         assert "U-expired" in pushed and "U-current" not in pushed
         assert listed[rows["expired"]] == "active" and listed[rows["current"]] == "banned"
         conn.rollback()
+
+
+def test_deleting_an_account_clears_its_line_user_id(app_module, pg_cluster):
+    """刪除帳號時，綁定 LINE 用的編號一起清掉（留著的話那個 LINE 帳號還收得到推播）。
+    沒開過 LINE 的店沒有這一欄，刪除帳號照樣要成功。"""
+    import psycopg
+
+    import tenancy
+    from auth_utils import profile
+
+    with tenancy.use("shop-b"), psycopg.connect(pg_cluster["shop_b"]) as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO users (email, name, role, status, line_user_id) "
+            "VALUES ('line-delete@shop.test', '要刪的人', 3, 'active', 'U-line-delete') RETURNING id"
+        )
+        uid = cur.fetchone()[0]
+        conn.commit()
+        profile.delete_self(cur, uid)
+        conn.commit()
+        cur.execute("SELECT line_user_id, status FROM users WHERE id = %s", (uid,))
+        assert cur.fetchone() == (None, "deleted")
+
+        # 沒有 line_user_id 這一欄的店：在交易裡拿掉這一欄再刪一個帳號，最後還原。
+        cur.execute(
+            "INSERT INTO users (email, name, role, status) "
+            "VALUES ('no-line-column@shop.test', '沒有欄位', 3, 'active') RETURNING id"
+        )
+        other = cur.fetchone()[0]
+        cur.execute("ALTER TABLE users DROP COLUMN line_user_id")
+        profile.delete_self(cur, other)
+        cur.execute("SELECT status FROM users WHERE id = %s", (other,))
+        assert cur.fetchone() == ("deleted",)
+        conn.rollback()
