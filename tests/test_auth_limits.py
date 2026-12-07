@@ -124,8 +124,10 @@ def test_forged_tokens_do_not_use_up_the_shared_budget(client, tokens, monkeypat
 
 
 def _session_tokens(url: str, email: str) -> list[str]:
+    """這個 email 還留著的 session——資料庫只存雜湊，所以回傳的也是雜湊，
+    要跟 sessions.hash_token(token) 比。"""
     with psycopg.connect(url) as conn:
-        rows = conn.execute("SELECT token FROM sessions WHERE email = %s", (email,)).fetchall()
+        rows = conn.execute("SELECT token_hash FROM sessions WHERE email = %s", (email,)).fetchall()
     return [r[0] for r in rows]
 
 
@@ -138,7 +140,7 @@ def test_logging_in_again_and_again_keeps_at_most_ten_sessions(client, app_modul
               for _ in range(sessions.MAX_SESSIONS_PER_EMAIL + 3)]
     kept = _session_tokens(pg_cluster["shop_a"], email)
     assert len(kept) == sessions.MAX_SESSIONS_PER_EMAIL
-    assert issued[-1] in kept, "剛登入的那一張一定要留著"
+    assert sessions.hash_token(issued[-1]) in kept, "剛登入的那一張一定要留著"
     assert client.get("/v/shop-a/auth/status", headers=_auth(issued[0], IP)).status_code == 401, \
         "被擠掉的那張不能再用"
 
@@ -158,14 +160,14 @@ def test_the_least_recently_used_session_goes_first_not_the_oldest(app_module, p
         for i, token in enumerate(first):
             created = now - dt.timedelta(minutes=200 - i)
             last_seen = now - dt.timedelta(minutes=1 if i == 0 else 100 - i)
-            cur.execute("UPDATE sessions SET created_at = %s, last_seen_at = %s WHERE token = %s",
-                        (created, last_seen, token))
+            cur.execute("UPDATE sessions SET created_at = %s, last_seen_at = %s WHERE token_hash = %s",
+                        (created, last_seen, sessions.hash_token(token)))
         newest = sessions.create_session(cur, email)
         conn.commit()
     kept = set(_session_tokens(url, email))
-    assert first[0] in kept, "最早發、但最近還在用的那張要留著"
-    assert first[1] not in kept, "最久沒用的那張被擠掉"
-    assert newest in kept and len(kept) == sessions.MAX_SESSIONS_PER_EMAIL
+    assert sessions.hash_token(first[0]) in kept, "最早發、但最近還在用的那張要留著"
+    assert sessions.hash_token(first[1]) not in kept, "最久沒用的那張被擠掉"
+    assert sessions.hash_token(newest) in kept and len(kept) == sessions.MAX_SESSIONS_PER_EMAIL
 
 
 def test_other_emails_are_not_touched(app_module, pg_cluster, tokens):
