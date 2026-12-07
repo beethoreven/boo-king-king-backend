@@ -26,7 +26,10 @@
 
 from __future__ import annotations
 
+import re
 import threading
+
+from psycopg import sql
 
 import tenancy
 from db import default_templates
@@ -53,6 +56,78 @@ def _existing_columns(cur, table: str) -> set[str]:
         (table,),
     )
     return {row[0] for row in cur.fetchall()}
+
+
+def _column_info(cur, table: str) -> dict[str, tuple[str, bool, str | None]]:
+    """欄位名 → (型別, 可不可以是 NULL, 預設值)。只看目前的 schema，理由同上。"""
+    cur.execute(
+        "SELECT column_name, data_type, is_nullable = 'YES', column_default "
+        "FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = %s",
+        (table,),
+    )
+    return {name: (dtype, nullable, default) for name, dtype, nullable, default in cur.fetchall()}
+
+
+# ── 開機時不拿會擋請求的表鎖 ─────────────────────────────────────
+#
+# ensure_schema 在每個 worker、每家店第一次連資料庫時都會跑。schema 已經是最新的
+# 時候，它只該讀目錄；下任何 DDL 都會拿表鎖，就算那句 DDL 最後什麼都沒改：
+#
+#   ALTER TABLE … ADD COLUMN IF NOT EXISTS、DROP CONSTRAINT IF EXISTS、
+#   ALTER COLUMN … TYPE／SET DEFAULT／SET NOT NULL     → ACCESS EXCLUSIVE（連讀都擋）
+#   CREATE INDEX IF NOT EXISTS                         → SHARE（擋所有寫入）
+#
+# 部署或 worker 重啟時，這些鎖會跟正在進來的請求排隊，最糟互相等成死結。所以每一句
+# DDL 都要「先查目錄，真的要改才下」。測試 tests/test_schema_boot_locks.py 在已經
+# 建好的資料庫上重跑一次，看有沒有拿到比一般讀寫更強的鎖。
+
+
+def _create_index(cur, ddl: str) -> None:
+    """索引不存在才建。ddl 照常寫 CREATE [UNIQUE] INDEX IF NOT EXISTS <名稱> …。"""
+    name = re.search(r"INDEX IF NOT EXISTS (\w+)", ddl).group(1)
+    cur.execute(
+        "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = %s",
+        (name,),
+    )
+    if cur.fetchone() is None:
+        cur.execute(ddl)
+
+
+def _constraint_exists(cur, table: str, name: str) -> bool:
+    cur.execute(
+        "SELECT 1 FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+        "WHERE t.relnamespace = current_schema()::regnamespace "
+        "AND t.relname = %s AND c.conname = %s",
+        (table, name),
+    )
+    return cur.fetchone() is not None
+
+
+def _set_check(cur, table: str, name: str, check: str) -> None:
+    """讓 CHECK 約束 name 的條件是 check。已經是了就什麼都不做。
+
+    ★ 條件改過之後要換成新的，所以不能只看「有沒有這個約束」。比對的是建約束時
+      一起寫進約束註解的條件原文，不是 pg_get_constraintdef：資料庫會把條件改寫成
+      它自己的格式（加括號、型別轉換），跟程式裡的字串比不起來。沒有註解的舊約束
+      （這個做法之前建的）會換一次，之後就有註解了。
+    """
+    cur.execute(
+        "SELECT obj_description(c.oid, 'pg_constraint') "
+        "FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+        "WHERE t.relnamespace = current_schema()::regnamespace "
+        "AND t.relname = %s AND c.conname = %s",
+        (table, name),
+    )
+    row = cur.fetchone()
+    if row is not None and row[0] == check:
+        return
+    cur.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}").format(
+        sql.Identifier(table), sql.Identifier(name)))
+    cur.execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})").format(
+        sql.Identifier(table), sql.Identifier(name), sql.SQL(check)))
+    cur.execute(sql.SQL("COMMENT ON CONSTRAINT {} ON {} IS {}").format(
+        sql.Identifier(name), sql.Identifier(table), sql.Literal(check)))
 
 
 def ensure_ready(conn) -> None:
@@ -143,8 +218,9 @@ def _ensure_line(cur) -> None:
     #
     # ★ userId 是 per-channel 的：每店一個 LINE 官方帳號，各自是獨立的
     #   id 空間，跟每店獨立基礎設施的架構一致。
-    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS line_user_id TEXT")
-    cur.execute(
+    if "line_user_id" not in _existing_columns(cur, "users"):
+        cur.execute("ALTER TABLE users ADD COLUMN line_user_id TEXT")
+    _create_index(cur,
         "CREATE UNIQUE INDEX IF NOT EXISTS users_line_user_id_key "
         "ON users (line_user_id) WHERE line_user_id IS NOT NULL"
     )
@@ -288,11 +364,11 @@ def _ensure_busy_day(cur) -> None:
         )
         """
     )
-    cur.execute(
+    _create_index(cur,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_busy_day_store "
         "ON busy_day (busy_date) WHERE busy_source = 'store'"
     )
-    cur.execute(
+    _create_index(cur,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_busy_day_gm "
         "ON busy_day (user_id, busy_date) WHERE busy_source = 'gm'"
     )
@@ -331,7 +407,7 @@ def _ensure_sessions(cur) -> None:
     )
     _hash_plaintext_session_tokens(cur)
     # 「把某個使用者的所有 session 一次撤銷」會用到（停用帳號時）
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_sessions_email ON sessions (email)")
+    _create_index(cur, "CREATE INDEX IF NOT EXISTS idx_sessions_email ON sessions (email)")
     # 還沒註冊的人登入時的 Google 帳號編號，/auth/register 建帳號時寫進
     # users.google_sub（見 _ensure_users），寫完就清掉。已經有帳號的人登入時當場
     # 比對、記在 users，這一欄是 NULL。
@@ -424,11 +500,11 @@ def _ensure_abuse_log(cur) -> None:
         """
     )
     # 查詢一律是「某人最近發生什麼」或「最近全站發生什麼」，兩者都靠這個索引。
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS idx_abuse_log_user_time "
         "ON abuse_log (user_id, last_at DESC)"
     )
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS idx_abuse_log_time ON abuse_log (last_at DESC)"
     )
 
@@ -659,12 +735,14 @@ def _ensure_users(cur) -> None:
     #   （5 分鐘／24 小時／30 天），光有狀態就得有人在到期那一刻去解除它。
     #   存下到期時間之後，判定時當場算就好——跟劇本上架用的是同一招，
     #   不需要一個每分鐘醒來的排程（理由見 db/listing.py）。
-    for ddl in (
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS abuse_point INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ",
+    existing = _existing_columns(cur, "users")
+    for col, ddl in (
+        ("abuse_point", "INTEGER NOT NULL DEFAULT 0"),
+        ("banned_until", "TIMESTAMPTZ"),
         # LINE 的 line_user_id 不在這裡：它只屬於有開 LINE 的店，見 _ensure_line。
     ):
-        cur.execute(ddl)
+        if col not in existing:
+            cur.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
 
     # ── Google 帳號綁定（2026-12 加）──────────────────────────
     #
@@ -700,7 +778,8 @@ def _ensure_users(cur) -> None:
     # 「資料表說可以、schema 說不行」的矛盾。
     #
     # 外鍵給的保證更強也更誠實：role 一定指得到 roles 裡真實存在的一列。
-    cur.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
+    if _constraint_exists(cur, "users", "users_role_check"):
+        cur.execute("ALTER TABLE users DROP CONSTRAINT users_role_check")
     cur.execute(
         """
         DO $$
@@ -765,7 +844,7 @@ def _ensure_mmg_character(cur) -> None:
         )
         """
     )
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS mmg_character_mmg ON mmg_character (mmg_id, position)"
     )
     if "intro_characters" in _existing_columns(cur, "mmg"):
@@ -806,7 +885,7 @@ def _ensure_intro_view(cur) -> None:
         )
         """
     )
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS intro_view_viewed_at ON intro_view (viewed_at)"
     )
 
@@ -844,7 +923,7 @@ def _ensure_audit_log(cur) -> None:
         """
     )
     # 列表（最新的在前）、合併（最近 5 分鐘內）、清除（180 天前）都是照時間找。
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log (last_at DESC)"
     )
 
@@ -1137,31 +1216,38 @@ def _ensure_mmg(cur) -> None:
     # DATE → TIMESTAMP。舊值是日期，轉過來就是那天 00:00，語意不變
     # （原本「那一天整天都開放」＝「從那天 00:00 起開放」）。
     # 預設值要先拆掉再改型別，不然 Postgres 會拒絕轉換舊的 DATE 預設。
-    cur.execute("ALTER TABLE mmg ALTER COLUMN start_booking DROP DEFAULT")
-    cur.execute(
-        "ALTER TABLE mmg ALTER COLUMN start_booking TYPE TIMESTAMP "
-        "USING start_booking::timestamp"
-    )
-    cur.execute(
-        "ALTER TABLE mmg ALTER COLUMN start_booking SET DEFAULT "
-        "(NOW() AT TIME ZONE 'Asia/Taipei')"
-    )
-    cur.execute("ALTER TABLE mmg ALTER COLUMN start_booking SET NOT NULL")
-    cur.execute(
-        "ALTER TABLE mmg ALTER COLUMN end_booking TYPE TIMESTAMP "
-        "USING end_booking::timestamp"
-    )
+    #
+    # ★ 每一步都先看目前的樣子，已經是了就不下（理由見檔案前面「開機時不拿會擋請求
+    #   的表鎖」）。
+    info = _column_info(cur, "mmg")
+    start_type, start_nullable, start_default = info["start_booking"]
+    if start_type == "date":
+        cur.execute("ALTER TABLE mmg ALTER COLUMN start_booking DROP DEFAULT")
+        cur.execute(
+            "ALTER TABLE mmg ALTER COLUMN start_booking TYPE TIMESTAMP "
+            "USING start_booking::timestamp"
+        )
+        start_default = None
+    if start_default is None:
+        cur.execute(
+            "ALTER TABLE mmg ALTER COLUMN start_booking SET DEFAULT "
+            "(NOW() AT TIME ZONE 'Asia/Taipei')"
+        )
+    if start_nullable:
+        cur.execute("ALTER TABLE mmg ALTER COLUMN start_booking SET NOT NULL")
+    if info["end_booking"][0] == "date":
+        cur.execute(
+            "ALTER TABLE mmg ALTER COLUMN end_booking TYPE TIMESTAMP "
+            "USING end_booking::timestamp"
+        )
     # 既有資料可能已經有顛倒的區間（上一版沒有這個約束），所以先清乾淨
     # 再上約束，否則 ADD CONSTRAINT 會失敗、整個 ensure_schema 起不來。
     cur.execute(
         "UPDATE mmg SET end_booking = NULL "
         "WHERE end_booking IS NOT NULL AND end_booking <= start_booking"
     )
-    cur.execute("ALTER TABLE mmg DROP CONSTRAINT IF EXISTS mmg_listing_order")
-    cur.execute(
-        "ALTER TABLE mmg ADD CONSTRAINT mmg_listing_order CHECK ("
-        "end_booking IS NULL OR end_booking > start_booking)"
-    )
+    _set_check(cur, "mmg", "mmg_listing_order",
+               "end_booking IS NULL OR end_booking > start_booking")
     if "room_id" not in existing:
         # 既有資料一律歸到第一間包廂：導入這個欄位之前只有一間，
         # 所有劇本本來就都在那裡演。
@@ -1240,7 +1326,7 @@ def _ensure_schedule(cur) -> None:
         """
     )
     # 日曆一次要撈一個月的例外，走這個索引。
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS idx_mmg_exception_date "
         "ON mmg_schedule_exception (mmg_id, exception_date)"
     )
@@ -1253,17 +1339,11 @@ def _ensure_mmg_gm_constraints(cur) -> None:
     這條規則在 gm{n}_user 還是獨立資料表的時候跨兩張表、寫不成 CHECK；
     現在兩個欄位同表，資料庫可以自己擋下矛盾的資料。
 
-    先 DROP 再 ADD 是為了冪等——同一個 process 重跑不會因為約束已存在而失敗，
-    改了條件內容之後也會換成新版本。
+    條件改了內容之後會換成新版本；沒改就不動（見 _set_check）。
     """
     for n in (1, 2, 3, 4):
-        cur.execute(f"ALTER TABLE mmg DROP CONSTRAINT IF EXISTS gm{n}_slot_consistent")
-        cur.execute(
-            f"""
-            ALTER TABLE mmg ADD CONSTRAINT gm{n}_slot_consistent
-            CHECK (gm{n}_name IS NOT NULL OR cardinality(gm{n}_user) = 0)
-            """
-        )
+        _set_check(cur, "mmg", f"gm{n}_slot_consistent",
+                   f"gm{n}_name IS NOT NULL OR cardinality(gm{n}_user) = 0")
 
 
 def _ensure_booking_record(cur) -> None:
@@ -1434,12 +1514,12 @@ def _ensure_booking_record(cur) -> None:
     # 場次查詢與序位計算共用這一個索引。結尾帶 created_at 是刻意的：
     # 上面那段 ROW_NUMBER 的 ORDER BY 就是 created_at，索引順序對上之後
     # 排序可以直接走索引，不需要額外的 sort 步驟。
-    cur.execute(
+    _create_index(cur,
         "CREATE INDEX IF NOT EXISTS idx_booking_slot "
         "ON booking_record (mmg_id, session_date, session_time, created_at)"
     )
     # 某玩家的預約紀錄
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_booking_player ON booking_record (player_id)")
+    _create_index(cur, "CREATE INDEX IF NOT EXISTS idx_booking_player ON booking_record (player_id)")
 
     # 既有資料庫補欄位。這裡補出來的欄位會排在最後面，拿不到上面
     # CREATE TABLE 的相鄰順序——正式環境的 gm{n}_confirmed 是用一支一次性
