@@ -332,6 +332,16 @@ def _ensure_sessions(cur) -> None:
     _hash_plaintext_session_tokens(cur)
     # 「把某個使用者的所有 session 一次撤銷」會用到（停用帳號時）
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sessions_email ON sessions (email)")
+    # 還沒註冊的人登入時的 Google 帳號編號，/auth/register 建帳號時寫進
+    # users.google_sub（見 _ensure_users），寫完就清掉。已經有帳號的人登入時當場
+    # 比對、記在 users，這一欄是 NULL。
+    #
+    # ★ 先查再加，不要寫成 ADD COLUMN IF NOT EXISTS：那一句就算欄位已經在，也要先拿到
+    #   整張表最強的鎖（連 SELECT 都擋）才知道可以跳過。這段每個行程開機都會跑，同一個
+    #   交易裡還鎖著別的表；一般請求是先讀 sessions 再讀別的表，兩邊各拿著一張、等對方
+    #   那一張，就是死結（實測過）。
+    if "google_sub" not in _existing_columns(cur, "sessions"):
+        cur.execute("ALTER TABLE sessions ADD COLUMN google_sub TEXT")
 
 
 def _hash_plaintext_session_tokens(cur) -> None:
@@ -648,6 +658,33 @@ def _ensure_users(cur) -> None:
         # LINE 的 line_user_id 不在這裡：它只屬於有開 LINE 的店，見 _ensure_line。
     ):
         cur.execute(ddl)
+
+    # ── Google 帳號綁定（2026-12 加）──────────────────────────
+    #
+    # google_sub    這個帳號第一次登入時用的 Google 帳號編號（Google 給的 sub，
+    #               帳號不變它就不變）。之後登入除了 email，這個編號也要對得上，
+    #               見 auth_utils/whitelist.py 的 bind_google_account。
+    #
+    # ★ 為什麼不只看 email：同一個 email 有可能換了主人。公司或學校的網域信箱被收回
+    #   再發給別人、自己的網域過期被別人買走，新主人都能用這個 email 開一個 Google
+    #   帳號：email 一樣、編號不一樣。只看 email 的話，他一登入就是原本那個人。
+    # ★ NULL 是「還沒記」：既有的帳號、管理員新增的帳號，第一次登入時記下。自己
+    #   註冊的人在註冊那一刻就記（編號先放在他登入的那張 session，見 _ensure_sessions）。
+    # ★ 管理員改 email 時清成 NULL，新的 email 下次登入再記（見 admin_utils/users_admin.py
+    #   的 update）；刪除帳號時也清掉（auth_utils/profile.py 的 delete_self）。
+    # ★ 換了 Google 帳號、email 卻一樣的人（例如舊的 Google 帳號刪掉，用同一個公司信箱
+    #   重開）會被擋在登入。店家確認是本人之後重新綁定：清掉綁定，並撤銷這個 email 的
+    #   session（不撤銷的話，舊的 Google 帳號登入過的裝置要等本人重新登入、記下新的
+    #   編號時才會被登出，見 app.py 的 login）：
+    #
+    #       UPDATE users SET google_sub = NULL WHERE lower(email) = lower('那個人的 email');
+    #       DELETE FROM sessions WHERE lower(email) = lower('那個人的 email');
+    #
+    #   或在管理介面把他的 email 改成別的、存檔，再改回來、存檔（改 email 本來就會做
+    #   這兩件事）。
+    # ★ 先查再加，理由見 _ensure_sessions 的 google_sub。
+    if "google_sub" not in _existing_columns(cur, "users"):
+        cur.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
 
     # ── role 從 CHECK 換成外鍵（2026-09-01）────────────────────
     #

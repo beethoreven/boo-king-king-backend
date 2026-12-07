@@ -104,6 +104,25 @@ def update(cur, user_id: int, data: dict) -> bool:
          new["line_id"], new["phone"], user_id),
     )
 
+    # 改了登入 email：Google 帳號的綁定清掉，新舊兩個 email 名下的 session 都撤銷。
+    #
+    # ★ 綁定要清：新的 email 通常是另一個 Google 帳號（管理員改它最常見的理由就是
+    #   對方換了 Google 帳號），不清的話他用新 email 登入會因為編號對不上被擋下。
+    #   新的 email 下次登入時再記（見 db/schema.py 的 google_sub）。
+    # ★ 舊 email 的 session 要撤銷：那幾張解析出來是舊 email，已經沒有對應的帳號，
+    #   前端會把他當成還沒註冊、給他註冊表單。之後只要舊 email 又有了帳號（他自己
+    #   再註冊一次，或那個信箱換了主人、新主人來註冊），那幾張 session 就直接變成
+    #   那個帳號的，連 Google 都不用再登入一次。
+    # ★ 新 email 的 session 也要撤銷：那幾張是新 email 還沒有帳號時登入拿到的，登入的
+    #   不一定是這個帳號的主人；不撤銷的話，它們現在就是這個帳號的 session，完全沒比對
+    #   過 Google 帳號。撤銷之後要重新登入，那時記下的才是這個帳號的 Google 帳號。
+    # ★ 比的是轉成小寫的 email：資料庫裡存的有大寫（不是經過這裡存的）的話，這次存檔
+    #   會順手改成小寫，那不算換了 email。
+    if new["email"] != current["email"].strip().lower():
+        cur.execute("UPDATE users SET google_sub = NULL WHERE id = %s", (user_id,))
+        sessions.delete_sessions_for_email(cur, current["email"])
+        sessions.delete_sessions_for_email(cur, new["email"])
+
     # 帳號從啟用轉成停用時，主動撤銷它名下所有 session。
     #
     # 光刪 session
@@ -172,10 +191,10 @@ def update(cur, user_id: int, data: dict) -> bool:
 
 
 def create(cur, data: dict) -> int:
-    """新增使用者，回傳新 id。
+    """管理員從管理介面新增使用者，回傳新 id。
 
-    這個系統的帳號由管理員建立，不是自助註冊（/auth/login 找不到對應
-    email 就直接回 403，不會自動建帳號）。
+    玩家也可以自己註冊（app.py 的 /auth/register）；這裡給的是店家要先把人加進來、
+    或要直接指定角色的情況。
     """
     email = (data.get("email") or "").strip().lower()
     if not email:
@@ -201,4 +220,9 @@ def create(cur, data: dict) -> int:
             (data.get("phone") or "").strip() or None,
         ),
     )
-    return cur.fetchone()[0]
+    user_id = cur.fetchone()[0]
+    # 這個 email 在還沒有帳號時登入拿到的 session 全部撤銷：登入的不一定是管理員要開
+    # 帳號給的那個人，不撤銷的話它們現在就是這個帳號的 session，沒比對過 Google 帳號
+    # （理由見 auth_utils/sessions.py 的「帳號有了主人之後」）。本人的話再登入一次就好。
+    sessions.delete_sessions_for_email(cur, email)
+    return user_id

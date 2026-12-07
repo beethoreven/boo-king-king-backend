@@ -133,9 +133,10 @@ def _session_tokens(url: str, email: str) -> list[str]:
 
 def test_logging_in_again_and_again_keeps_at_most_ten_sessions(client, app_module, pg_cluster, monkeypatch):
     from auth_utils import sessions
+    from auth_utils.google_auth import GoogleIdentity
 
     email = "again-and-again@shop.test"
-    monkeypatch.setattr(app_module, "verify_google_id_token", lambda t: email)
+    monkeypatch.setattr(app_module, "verify_google_id_token", lambda t: GoogleIdentity(email, "sub-again"))
     issued = [client.post("/v/shop-a/auth/login", json={"id_token": "x"}, headers=IP).get_json()["session_token"]
               for _ in range(sessions.MAX_SESSIONS_PER_EMAIL + 3)]
     kept = _session_tokens(pg_cluster["shop_a"], email)

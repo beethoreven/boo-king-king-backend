@@ -117,8 +117,9 @@ def delete_self(cur, user_id: int) -> int:
     row = cur.fetchone()
     email = row[0] if row else None
 
+    # Google 帳號的編號（google_sub）也一起清：已刪除的帳號登不進來，留著沒有用途。
     cur.execute(
-        "UPDATE users SET name = NULL, line_id = NULL, phone = NULL, "
+        "UPDATE users SET name = NULL, line_id = NULL, phone = NULL, google_sub = NULL, "
         "status = 'deleted' WHERE id = %s",
         (user_id,),
     )

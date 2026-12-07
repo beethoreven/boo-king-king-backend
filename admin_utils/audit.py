@@ -30,6 +30,9 @@ pool.connection() 正常離開就會 commit（見 db/connection.py），先記�
 搭，所以 record_denied() 自己開一條連線寫。寫失敗只記 log、不影響回應：擋下這件事
 本身已經成立。
 
+登入時 Google 帳號跟這個帳號綁定的不同（app.py 的 login）也記成被拒。那裡手上已經
+有交易，用 record_denied_in_tx() 寫在同一個交易裡。
+
 ★ 短時間內同一個人重複試同一個動作，併成一列（hits 加一、時間與對象換成最新的），
   不一直插新列。任何人都能自己註冊成玩家，而每個帳號每分鐘可以送 240 個請求
   （auth_utils/guard.py）——每被擋一次就插一列的話，一個帳號一天能塞進幾十萬列，
@@ -88,6 +91,9 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     "user.deactivate": ("停用帳號", "user"),
     "user.ban": ("停權", "user"),
     "user.profile": ("改姓名或聯絡資料", "user"),
+    # 有人用這個帳號的 email 登入，Google 帳號卻不是這個帳號綁定的那一個（見 app.py 的
+    # login）。記在被冒用的帳號名下：試的人是誰無從得知，他手上只有這個帳號的 email。
+    "user.google_mismatch": ("登入被拒：不是這個帳號綁定的 Google 帳號", None),
     # 劇本
     "mmg.view": ("查看劇本管理", "mmg"),
     "mmg.create": ("新增劇本", "mmg"),
@@ -193,6 +199,16 @@ def record_denied(actor_id: int, action: str, target=None) -> None:
                 conn.commit()
     except Exception as exc:  # noqa: BLE001 - 擋下已經成立，紀錄失敗不該把 403 變成 500
         log.warning("操作紀錄（被拒）寫入失敗：%s", type(exc).__name__)
+
+
+def record_denied_in_tx(cur, actor_id: int, action: str, target=None) -> None:
+    """跟 record_denied 一樣記成被拒、一樣合併，差別是用呼叫端的交易。
+
+    給在路由裡、手上已經有交易時才擋下的情況（目前是登入時 Google 帳號對不上，見
+    app.py 的 login）。呼叫端擋下之後要自己 commit：寫不進去的話整個請求 500，
+    不會變成「擋下了卻沒留紀錄」。
+    """
+    _merge_denied(cur, actor_id, action, target)
 
 
 def _merge_denied(cur, actor_id: int, action: str, target) -> None:

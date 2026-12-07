@@ -749,9 +749,10 @@ def login():
     if not id_token:
         return jsonify({"error": "缺少 id_token"}), 400
 
-    email = verify_google_id_token(id_token)
-    if email is None:
+    identity = verify_google_id_token(id_token)
+    if identity is None:
         return jsonify({"error": "Google 憑證無效"}), 401
+    email = identity.email
 
     with pool.connection() as conn:
         with conn.cursor() as cur:
@@ -776,6 +777,39 @@ def login():
                     "error": "此帳號已刪除", "code": "deleted", "email": email,
                 }), 403
 
+            # ★ email 對了還不夠，Google 帳號也要是這個帳號綁定的那一個（第一次登入時
+            #   記下，理由見 db/schema.py 的 google_sub）。不是就不發 session，在操作紀錄
+            #   記一筆。不自動改綁：要改綁由店家處理（同一處有寫怎麼做）。
+            # ★ 停權、停用的帳號一樣要比對：他們拿得到 session（見下面），換了主人的
+            #   email 不能因為帳號被停權就繞過這一道。
+            if user is not None:
+                bound = whitelist.bind_google_account(cur, user, identity.sub)
+                if bound is None:
+                    # 讀到帳號之後，管理員剛好改了這個帳號的 email。什麼都不記、不發
+                    # session，請他再登入一次，那時就照改過之後的狀態走。
+                    conn.rollback()
+                    print(
+                        f"[info] 店家 {tenancy.current().id}：帳號 id={user['id']} 登入時 email "
+                        "剛好被改掉，請他重登（409）",
+                        flush=True,
+                    )
+                    return jsonify({"error": "帳號資料剛好被修改，請再登入一次"}), 409
+                if bound is whitelist.Binding.OTHER:
+                    audit.record_denied_in_tx(cur, user["id"], "user.google_mismatch")
+                    conn.commit()
+                    return jsonify({
+                        "error": "這個 email 之前是用另一個 Google 帳號登入的，這次不能登入。"
+                                 "如果你換了 Google 帳號，請聯絡店家。",
+                        "code": "google_account_mismatch",
+                    }), 403
+                if bound is whitelist.Binding.FIRST:
+                    # 這個帳號第一次記下 Google 帳號：這個 email 名下原本的 session 全部撤銷。
+                    # 它們都是還沒有綁定時發的（例如部署綁定之前、店家清掉綁定之前），沒比對過
+                    # Google 帳號，看不出是誰的。代價是本人其他裝置要再登入一次，只在記下的那一次。
+                    sessions.delete_sessions_for_email(cur, email)
+                else:
+                    sessions.revoke_other_google_accounts(cur, email, identity.sub)
+
             # 被停權的照樣發。他要能進到畫面看見「未授權」這件事本身——
             # 直接擋在登入頁只會讓他一直重登。每一支受保護的路由仍然會
             # 擋下他，這張憑證換不到任何資料。
@@ -783,7 +817,10 @@ def login():
             # 沒在名單裡的照樣發 session。他的身分 Google 已經驗過了，
             # 缺的只是聯絡資料——那要靠 /auth/register 補，而註冊本身就需要
             # 一張憑證來證明「填這份表的人就是剛才登入的那個 email」。
-            token = sessions.create_session(cur, email)
+            # 他的 Google 帳號編號先放在這張 session，註冊時一起寫進帳號。
+            token = sessions.create_session(
+                cur, email, google_sub=identity.sub if user is None else None,
+            )
             has_contact = (
                 profile.has_complete_contact(profile.get(cur, user["id"]))
                 if user is not None else False
@@ -929,11 +966,18 @@ def register():
             if email is None:
                 conn.commit()
                 return jsonify({"error": "登入憑證無效或已過期"}), 401
+            # ★ 寫進帳號的 Google 帳號編號，一律是登入時存在伺服器上這張 session 的那一個，
+            #   不從請求內容拿：請求內容是使用者自己送的，拿它就等於讓人自己挑要綁哪個
+            #   Google 帳號。
+            google_sub = sessions.pending_google_sub(cur, token)
             try:
-                user = whitelist.register_self(cur, email, body)
+                user = whitelist.register_self(cur, email, body, google_sub=google_sub)
             except ValueError as exc:
                 conn.rollback()
                 return jsonify({"error": str(exc)}), 400
+            # 帳號有了主人：同一個 email 名下別的 Google 帳號登入的 session 撤銷
+            # （理由見 auth_utils/sessions.py 的「帳號有了主人之後」）。
+            sessions.revoke_others_after_register(cur, email, google_sub, keep=token)
             conn.commit()
 
     return jsonify({

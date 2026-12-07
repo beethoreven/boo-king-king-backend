@@ -428,13 +428,13 @@ def test_every_admin_and_gm_route_is_guarded_and_every_code_has_a_label(app_modu
             guarded += 1
     assert guarded > 30
 
-    # 程式裡寫死的代碼（_audit(...)、record_denied(...)）都要在 ACTIONS 裡。路由沒有
-    # 被測試打到的話，打錯字要等到正式環境存檔時才會 500，這裡先擋。
+    # 程式裡寫死的代碼（_audit(...)、record_denied(...)、record_denied_in_tx(...)）都要在
+    # ACTIONS 裡。路由沒有被測試打到的話，打錯字要等到正式環境存檔時才會 500，這裡先擋。
     used = set()
     for node in ast.walk(ast.parse(Path(app_module.__file__).read_text(encoding="utf-8"))):
         if isinstance(node, ast.Call):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if name in ("_audit", "record_denied"):
+            if name in ("_audit", "record_denied", "record_denied_in_tx"):
                 used |= {a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)}
     assert len(used) > 10
     assert used <= set(audit.ACTIONS), used - set(audit.ACTIONS)

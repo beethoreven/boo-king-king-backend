@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import enum
 import os
 import threading
 import time
@@ -162,12 +163,54 @@ def invalidate(email: str | None = None) -> None:
             cache.pop(email.lower().strip(), None)
 
 
-def register_self(cur, email: str, data: dict) -> dict:
+class Binding(enum.Enum):
+    """bind_google_account 的結果。"""
+
+    FIRST = "first"   # 這個帳號還沒記下 Google 帳號，這次記下了
+    SAME = "same"     # 本來記的就是這個 Google 帳號
+    OTHER = "other"   # 不是這個帳號綁定的 Google 帳號
+
+
+def bind_google_account(cur, user: dict, google_sub: str) -> Binding | None:
+    """登入時：這個帳號第一次登入就記下 Google 帳號的編號，之後要一樣才算數。
+
+    回傳 Binding，或 None：讀到帳號之後、記下之前，管理員剛好把這個帳號的 email
+    改掉了。呼叫端要分得出 FIRST 與 SAME：第一次記下時，這個 email 名下原本的
+    session 都沒比對過 Google 帳號，要全部撤銷（見 app.py 的 login）。
+
+    為什麼要多這一道、什麼時候清掉重記，見 db/schema.py 的 google_sub。
+
+    ★ 先鎖住這一列再讀（FOR UPDATE）：兩個不同的 Google 帳號同時第一次登入，第二個
+      要等第一個 commit，讀到的是第一個記下的編號，被擋下。沒有這把鎖的話，兩個都
+      讀到「還沒記」、都以為自己是第一次，後寫的蓋掉先寫的。
+    ★ 不自動改綁：編號不一樣就是不同的 Google 帳號，就算 email 一樣。
+    ★ 除了 id，email 也要還是登入時讀到的那一個。管理員改 email 會清空綁定；只比 id
+      的話，等列鎖的這一句會在改完之後執行，把舊 email 的 Google 帳號記到這個已經
+      換了 email 的帳號上，新 email 的主人反而登不進來。
+    """
+    cur.execute(
+        "SELECT google_sub FROM users WHERE id = %s AND lower(email) = lower(%s) FOR UPDATE",
+        (user["id"], user["email"]),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    if row[0] is None:
+        cur.execute("UPDATE users SET google_sub = %s WHERE id = %s", (google_sub, user["id"]))
+        return Binding.FIRST
+    return Binding.SAME if row[0] == google_sub else Binding.OTHER
+
+
+def register_self(cur, email: str, data: dict, *, google_sub: str | None = None) -> dict:
     """使用者自己填完聯絡資料、建立帳號。回傳新建的使用者。
 
     ★ email 一律取自呼叫端傳進來的「session 裡那個」，不是使用者送上來的
       欄位。前端的 email 欄位是唯讀的顯示用途，就算有人改了它、或直接打
       API 帶別的 email，也影響不到這裡——身分只由 Google 驗過的那一個決定。
+
+    ★ google_sub 是他登入那一刻的 Google 帳號（存在那張 session，見
+      sessions.pending_google_sub），一起記下來，下次登入就要對得上。
+      這一版之前登入、還沒註冊的人沒有它，傳 None，下次登入時才記。
 
     ★ 角色寫死 3（一般玩家）。開放讓呼叫端指定，等於讓任何人自己註冊成
       管理員。
@@ -195,10 +238,10 @@ def register_self(cur, email: str, data: dict) -> dict:
         raise ValueError("以下欄位不能空白：" + "、".join(missing))
 
     cur.execute(
-        "INSERT INTO users (email, name, role, status, line_id, phone) "
-        "VALUES (%s, %s, 3, 'active', %s, %s) "
+        "INSERT INTO users (email, name, role, status, line_id, phone, google_sub) "
+        "VALUES (%s, %s, 3, 'active', %s, %s, %s) "
         "RETURNING id, email, name, role, status",
-        (email, name, line_id, phone),
+        (email, name, line_id, phone, google_sub),
     )
     uid, mail, nm, role, status = cur.fetchone()
     invalidate(email)
