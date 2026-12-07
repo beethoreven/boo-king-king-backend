@@ -173,7 +173,6 @@ def test_back_to_gm_confirm_clears_confirmations_and_asks_again(shop):
 def test_new_booking_is_not_treated_as_sent_back(shop):
     """後台新增會套一次 update；那不是「改回去」，勾好的確認不能被清掉。"""
     from admin_utils import bookings_admin
-    from db import bookings
 
     cur = shop("shop-b")
     _set_function(cur, "deposit", "on")

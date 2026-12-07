@@ -289,7 +289,6 @@ def test_denied_attempts_are_recorded_and_merged(client, urls):
 
 
 def test_only_admins_can_read_the_log(client, tokens, urls):
-    url = urls["shop-a"]
     gm, gm_token = _new_user(urls, "shop-a", "audit-reader-gm@shop.test", role=2)
     player, player_token = _new_user(urls, "shop-a", "audit-reader@shop.test")
     for token in (gm_token, player_token):

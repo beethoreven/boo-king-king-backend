@@ -479,14 +479,14 @@ def future_bookings(cur, *, mmg_id: int | None = None, user_id: int | None = Non
     mmg_id 給的是這齣戲的；user_id 給的是這個人的，分成他主持的與他預訂的
     （同一個人兩種身分都可能有）。
     """
-    base = f"""
+    base = """
         SELECT b.id, m.name, u.name, b.session_date, b.session_time, b.status
           FROM booking_record b
           JOIN mmg m ON m.id = b.mmg_id
           JOIN users u ON u.id = b.player_id
          WHERE b.status NOT IN ('cancelled', 'ended')
            AND (b.session_date + b.session_time) >= (NOW() AT TIME ZONE 'Asia/Taipei')
-           AND {{cond}}
+           AND {cond}
          ORDER BY b.session_date, b.session_time, b.created_at
     """
 
