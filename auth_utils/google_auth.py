@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from typing import NamedTuple
 
 import cachecontrol
 import requests as requests_lib
@@ -119,8 +120,15 @@ def extract_bearer_token(request) -> str | None:
     return token or None
 
 
-def verify_google_id_token(token: str) -> str | None:
-    """驗證 Google ID Token，回傳已驗證的 email；失敗回傳 None。
+class GoogleIdentity(NamedTuple):
+    """驗證過的 Google 身分。"""
+
+    email: str   # 小寫、去頭尾空白
+    sub: str     # Google 帳號的編號：帳號不變它就不變；同一個 email 換了主人，編號會不一樣
+
+
+def verify_google_id_token(token: str) -> GoogleIdentity | None:
+    """驗證 Google ID Token，回傳已驗證的身分；失敗回傳 None。
 
     verify_oauth2_token 會一次檢查簽章、有效期限與 audience（必須是**這家店**
     的 GOOGLE_CLIENT_ID——少了這項檢查，任何人拿其他 Google 應用簽發的
@@ -128,6 +136,9 @@ def verify_google_id_token(token: str) -> str | None:
 
     另外要求 email_verified：Google 帳號可以綁一個未經驗證的 email，
     沒檢查這個等於接受任何人自稱的信箱。
+
+    sub 也一起回傳：登入時要比對它是不是這個帳號之前用的那個 Google 帳號
+    （見 auth_utils/whitelist.py 的 bind_google_account）。
     """
     client_id = tenancy.current().google_client_id
     if not token or not client_id:
@@ -150,5 +161,7 @@ def verify_google_id_token(token: str) -> str | None:
 
     if not payload.get("email_verified"):
         return None
-    email = payload.get("email")
-    return email.lower().strip() if email else None
+    email = (payload.get("email") or "").lower().strip()
+    sub = str(payload.get("sub") or "").strip()
+    # Google 簽出來的 ID token 一定兩個都有；少一個就不是我們認得的憑證。
+    return GoogleIdentity(email, sub) if email and sub else None

@@ -40,9 +40,10 @@ def _tables_containing(url: str, needle: str) -> list[str]:
 
 def test_the_database_never_holds_the_raw_token(client, app_module, pg_cluster, monkeypatch):
     from auth_utils import sessions
+    from auth_utils.google_auth import GoogleIdentity
 
     email = "raw-token-check@shop.test"
-    monkeypatch.setattr(app_module, "verify_google_id_token", lambda t: email)
+    monkeypatch.setattr(app_module, "verify_google_id_token", lambda t: GoogleIdentity(email, "sub-raw"))
     token = client.post("/v/shop-a/auth/login", json={"id_token": "x"}, headers=IP).get_json()["session_token"]
     assert client.get("/v/shop-a/auth/status", headers=_auth(token)).status_code == 200
 
@@ -71,7 +72,8 @@ def test_a_signed_out_or_evicted_token_stops_working_at_once(client, app_module,
         assert client.get("/v/shop-a/api/me", headers=_auth(token)).status_code == 200   # 進了快取
 
     assert client.post("/v/shop-a/auth/logout", headers=_auth(signed_out)).status_code == 200
-    monkeypatch.setattr(app_module, "verify_google_id_token", lambda t: email)
+    from auth_utils.google_auth import GoogleIdentity
+    monkeypatch.setattr(app_module, "verify_google_id_token", lambda t: GoogleIdentity(email, "sub-cache"))
     for _ in range(sessions.MAX_SESSIONS_PER_EMAIL):   # 擠掉最久沒用的那一張
         assert client.post("/v/shop-a/auth/login", json={"id_token": "x"}, headers=IP).status_code == 200
 

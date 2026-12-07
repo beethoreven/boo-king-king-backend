@@ -57,7 +57,7 @@ def google_token(google_signer, monkeypatch):
     return make
 
 
-def _verify(token: str) -> str | None:
+def _verify(token: str):
     import tenancy
     from auth_utils.google_auth import verify_google_id_token
 
@@ -65,8 +65,9 @@ def _verify(token: str) -> str | None:
         return verify_google_id_token(token)
 
 
-def test_a_valid_google_token_gives_the_lowercased_email(app_module, google_token):
-    assert _verify(google_token()) == "player@example.test"
+def test_a_valid_google_token_gives_the_lowercased_email_and_the_account_id(app_module, google_token):
+    identity = _verify(google_token())
+    assert (identity.email, identity.sub) == ("player@example.test", "1234567890")
 
 
 @pytest.mark.parametrize("claims, why", [
@@ -74,6 +75,7 @@ def test_a_valid_google_token_gives_the_lowercased_email(app_module, google_toke
     ({"email_verified": False}, "Google 沒驗證過的 email"),
     ({"exp": int(time.time()) - 600}, "已經過期"),
     ({"iss": "https://evil.example.test"}, "不是 Google 簽發的"),
+    ({"sub": ""}, "沒有 Google 帳號編號（登入時要拿它比對是不是同一個 Google 帳號）"),
 ])
 def test_google_tokens_that_must_be_refused(app_module, google_token, claims, why):
     assert _verify(google_token(**claims)) is None, why

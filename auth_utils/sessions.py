@@ -157,19 +157,22 @@ def hash_token(token: str) -> str:
 MAX_SESSIONS_PER_EMAIL = 10
 
 
-def create_session(cur, email: str) -> str:
+def create_session(cur, email: str, *, google_sub: str | None = None) -> str:
     """簽發一張新的 session token。超過 MAX_SESSIONS_PER_EMAIL 張就刪掉最久沒用的。
 
     呼叫端（/auth/login）負責先驗證 Google ID Token 並確認授權，
     這裡不重複做那兩件事。
+
+    google_sub 只有還沒註冊的人登入時才給：/auth/register 建帳號時要用它記下
+    這個帳號的 Google 帳號（見 pending_google_sub 與 db/schema.py 的 google_sub）。
     """
     email = email.lower().strip()
     random_part = secrets.token_hex(_RANDOM_HEX // 2)
     token = random_part + _tag(random_part)
     token_hash = hash_token(token)
     cur.execute(
-        "INSERT INTO sessions (token_hash, email) VALUES (%s, %s)",
-        (token_hash, email),
+        "INSERT INTO sessions (token_hash, email, google_sub) VALUES (%s, %s, %s)",
+        (token_hash, email, google_sub),
     )
     # 新的這張明確排除在外，其餘留最近用過的 MAX-1 張。
     # ★ 不能靠「新的這張 last_seen_at 最新」：欄位預設值是 NOW()，那是交易開始的時間，
@@ -246,6 +249,81 @@ def resolve_session(cur, token: str | None) -> str | None:
         with _touch_lock:
             state.resolved[token_hash] = (time.monotonic() + _RESOLVE_TTL_SECONDS, email)
     return email
+
+
+def pending_google_sub(cur, token: str) -> str | None:
+    """還沒註冊的人登入時存在這張 session 的 Google 帳號編號（見 create_session）。
+    登入時就已經有帳號、或是這一版之前發的 session，回 None。
+
+    ★ 呼叫端要先用 resolve_session 確認這張 token 有效，這裡不再檢查期限。
+    """
+    cur.execute("SELECT google_sub FROM sessions WHERE token_hash = %s", (hash_token(token),))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+# ── 帳號有了主人之後，收掉不是他的 session ─────────────────────
+#
+# 還沒註冊的 email 誰都可能登入過：一個 email 換過主人的話，前後兩個 Google 帳號
+# 都登入得了（見 db/schema.py 的 google_sub）。那些 session 解析出來只有 email，
+# 一旦這個 email 有了帳號，它們就直接是這個帳號的 session——require_auth 只比 email，
+# 不會再比一次 Google 帳號。所以帳號一有主人，就要把不屬於他的那幾張撤銷：
+#   - 自助註冊：revoke_others_after_register（app.py 的 register）
+#   - 已經有帳號的人登入、比對通過：revoke_other_google_accounts（app.py 的 login）
+#   - 管理員新增帳號、把 email 改成別的：那個 email 名下全部撤銷
+#     （admin_utils/users_admin.py，用 delete_sessions_for_email）
+
+
+def revoke_others_after_register(cur, email: str, google_sub: str | None, *, keep: str) -> None:
+    """自助註冊建好帳號之後呼叫：這個 email 名下的其他 session，不是同一個 Google
+    帳號登入的就撤銷；留下來的那幾張清掉暫放的編號。
+
+    keep 是用來註冊的那張 token，google_sub 是它暫放的編號（寫進帳號的那一個）。
+
+    ★ 暫放的編號是 NULL 的（這一版之前發的）看不出是誰登入的，一律撤銷。
+      google_sub 本身是 NULL 的話（用這一版之前的 session 註冊），其他全部撤銷。
+      撤錯的代價只是那台裝置要再登入一次。
+    ★ 暫放的編號用完就清：帳號已經記下了，留著沒有用處。
+    """
+    email = email.lower().strip()
+    cur.execute(
+        """
+        DELETE FROM sessions
+         WHERE lower(email) = %(email)s AND token_hash <> %(keep)s
+           AND (%(sub)s::text IS NULL OR google_sub IS DISTINCT FROM %(sub)s)
+        RETURNING token_hash
+        """,
+        {"email": email, "keep": hash_token(keep), "sub": google_sub},
+    )
+    for (gone,) in cur.fetchall():
+        _forget(gone)
+    _clear_pending_google_sub(cur, email)
+
+
+def revoke_other_google_accounts(cur, email: str, google_sub: str) -> None:
+    """已經有帳號的人登入、Google 帳號比對通過（google_sub 是帳號記下的那一個）之後
+    呼叫：這個 email 名下還暫放著別的編號的 session 撤銷，其餘清掉暫放的編號。
+
+    正常情況下一張都沒有：帳號有了主人的那一刻（註冊、管理員新增、改 email）就撤銷
+    過了。剩下的只會是剛好跟那一刻同時登入、晚一步寫進來的那幾張；有帳號之後發的
+    session 不暫放編號（見 create_session），所以暫放編號是 NULL 的不動。
+    """
+    email = email.lower().strip()
+    cur.execute(
+        "DELETE FROM sessions WHERE lower(email) = %s "
+        "AND google_sub IS NOT NULL AND google_sub <> %s RETURNING token_hash",
+        (email, google_sub),
+    )
+    for (gone,) in cur.fetchall():
+        _forget(gone)
+    _clear_pending_google_sub(cur, email)
+
+
+def _clear_pending_google_sub(cur, email: str) -> None:
+    cur.execute(
+        "UPDATE sessions SET google_sub = NULL WHERE lower(email) = %s AND google_sub IS NOT NULL",
+        (email,),
+    )
 
 
 def _maybe_touch(cur, token_hash: str) -> None:

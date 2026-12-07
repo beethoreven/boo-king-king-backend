@@ -90,14 +90,14 @@ def test_google_login_checks_the_stores_own_client_id(app_module, monkeypatch):
 
     def fake_verify(token, request, audience):
         seen.append(audience)
-        return {"email_verified": True, "email": "someone@shop.test"}
+        return {"email_verified": True, "email": "someone@shop.test", "sub": "42"}
 
     monkeypatch.setattr(google_auth.google_id_token, "verify_oauth2_token", fake_verify)
     header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "kid": "k"}).encode()).decode().rstrip("=")
     fake_jwt = f"{header}.e30.c2ln"
     for store in ("shop-a", "shop-b"):
         with tenancy.use(store):
-            assert google_auth.verify_google_id_token(fake_jwt) == "someone@shop.test"
+            assert google_auth.verify_google_id_token(fake_jwt) == ("someone@shop.test", "42")
     assert seen == [STORES["shop-a"]["google_client_id"], STORES["shop-b"]["google_client_id"]]
 
 
