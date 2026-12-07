@@ -130,6 +130,7 @@ boo-king-king/                 ← meta repo（不部署）
 - **改信件內容不必重新部署。** 主旨與內文在 `notification_template` 表，站名與網址在 `settings` 表，用 SQL 改，最多 10 分鐘生效（快取）。把範本的某一列刪掉，下次啟動會從 `db/default_templates.py` 補回預設內容；只補不存在的列，不會蓋掉改過的內容。
 - **開關有兩層，回答不同的問題：** `roles.email_notification` 是這個角色要不要收信（例：主持人一律不收），`notification_template.enabled` 是這封信要不要發（例：記點通知太吵）。
 - **沒設 `BREVO_API_KEY` 就整個停用，**其他功能完全不受影響，本機開發也不會誤寄信給真人。啟動時會印一行說明目前是開還是關，因為「沒寄信」是一種沉默的失敗：變數名打錯時所有請求照常成功，只是信永遠不會寄出去，而這件事沒有人會回報。
+- **每家店的網址與寄件人信箱沒有預設值。** `settings` 的 `site_url`（信裡按鈕的目標）與 `sender_email`（寄件人）新店家一定要自己填；任何一個沒填，這家店的通知信一律不寄，啟動時與每次該寄信時都會印出缺哪一個、怎麼補。預設值不放任何一家店的值：忘了改的新店家會用別家的網址與信箱照樣寄出去，而且不會有任何錯誤。
 
 ### 啟動時自動建表
 
@@ -466,6 +467,7 @@ Other design points:
 - **Changing an email needs no redeploy.** Subjects and bodies live in the `notification_template` table and the site name and URL in `settings`; edit them with SQL and they take effect within 10 minutes (cache). Delete a template row and the next start re-inserts the default from `db/default_templates.py` — only missing rows are filled, edited ones are never overwritten.
 - **Two switches answering different questions:** `roles.email_notification` decides whether a role receives email (e.g. game masters never do), `notification_template.enabled` whether an email is sent at all (e.g. abuse notices are too noisy).
 - **Without `BREVO_API_KEY` the whole feature is off,** everything else is unaffected, and local development can never email a real person. Startup prints one line saying whether it is on, because "no email sent" is a silent failure: with the variable name misspelt every request still succeeds, the emails just never go out, and nobody reports it.
+- **Each venue's URL and sender address have no defaults.** A new venue must fill in `site_url` (where the email button points) and `sender_email` (the sender) in `settings`; while either is empty, that venue sends no email at all, and both startup and every would-be email log which one is missing and how to fill it. The defaults hold no venue's values: a new venue that forgot to change them would keep sending with another venue's URL and address, without any error.
 
 ### Tables Are Created at Startup
 
