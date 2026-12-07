@@ -448,6 +448,13 @@ def _ensure_settings(cur) -> None:
     ★ site_url 特別容易忘記改。它是通知信裡那顆按鈕的目標，換網域之後
       如果沒跟著改，信寄得出去、按鈕卻連到一個不存在的地方——而寄信本身
       不會失敗，所以不會有任何錯誤讓你發現。
+
+    ★ 四個欄位都沒有預設值，每家店都要自己填（notifications.REQUIRED_SETTINGS）。
+      任何一個沒填，這家店的通知信一律不寄，啟動時和每次該寄信時都會印出缺哪一個、
+      怎麼補。預設值刻意不放任何一家店的值：放了的話，忘了改的新店家寄出去的信，
+      寄件人與信尾掛的是別家店的名字、按鈕連到別家店的網站、寄件信箱是別人的，
+      而且照樣寄得出去，沒有任何錯誤。
+      ON CONFLICT DO NOTHING，已經填過的店家不受影響。
     """
     cur.execute(
         """
@@ -460,10 +467,10 @@ def _ensure_settings(cur) -> None:
     cur.execute(
         """
         INSERT INTO settings (key, value) VALUES
-            ('site_name',    '步經徑'),
-            ('site_url',     'https://tutor-arthur-demo.boo-king-king.workers.dev'),
-            ('sender_name',  '步經徑'),
-            ('sender_email', 'beethoreven@gmail.com')
+            ('site_name',    ''),
+            ('site_url',     ''),
+            ('sender_name',  ''),
+            ('sender_email', '')
         ON CONFLICT (key) DO NOTHING
         """
     )

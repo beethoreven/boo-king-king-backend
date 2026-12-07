@@ -307,8 +307,13 @@ for _t in tenancy.all_tenants():
                 flush=True,
             )
             continue
-        with pool.connection():
-            pass  # 第一次連線會跑 ensure_ready，建表失敗就在這裡拋出來
+        # 第一次連線會跑 ensure_ready，建表失敗就在這裡拋出來。
+        # 順便看店家的必填設定填了沒：新店家最容易漏在這裡，而漏了不會有任何錯誤，
+        # 只會一封信都沒寄（見 notifications.REQUIRED_SETTINGS）。
+        with pool.connection() as _conn, _conn.cursor() as _cur:
+            _unconfigured = notifications.startup_warning(_cur)
+        if _unconfigured:
+            print(f"[warn] {_unconfigured}", flush=True)
 
 
 def bad_request(message: str):
