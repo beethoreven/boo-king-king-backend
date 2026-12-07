@@ -11,7 +11,7 @@ import logging
 import uuid
 
 from auth_utils.user_status import active_sql
-from db import line_template
+from db import functions, line_template
 from db.bookings import (
     REASON_GM_BUSY,
     REASON_NOT_OPEN,
@@ -40,26 +40,25 @@ log = logging.getLogger(__name__)
 #   命名空間不同就落在不同空間。
 _LINE_NS = uuid.uuid5(uuid.NAMESPACE_URL, "boo-king-king/line-webhook")
 
-# LINE 訂的場掛在誰名下。
+# LINE 訂的場掛在誰名下：下指令的那位店家人員（他綁定 LINE 的那個帳號）。
 #
-# ★ 這家店的 LINE 流程是「店主在群組裡幫玩家訂」，
-#   所以預約的 player_id 就是店主本人，不需要把群組成員跟系統帳號綁定。
-#   群組裡是誰要求的目前不記。
-#
-# ★ 跟 functions.SINGLE_GM_USER_ID 剛好是同一個人，但**意義不同**：那個是
-#   「誰主持」，這個是「這筆紀錄掛在誰名下」。哪天有店家要分開（例如有
-#   一個專門的『櫃檯』帳號），就是改這裡，不會誤動主持人那條。
-STORE_ACCOUNT_ID = 1
+# ★ 能訂場的人一定是綁定過 LINE 的店家人員（見 is_staff），所以一定知道是
+#   誰，不需要另外設定「掛在誰名下」。原本一律掛在 users.id = 1：哪天那個
+#   id 不是店主（匯入資料、店主換人、新店第一個帳號是別人），所有 LINE 訂的
+#   場就會悄悄掛到別人名下，而且看不出是誰在 LINE 上訂的。
 
 
 def _owner_name(cur) -> str:
-    """LINE 訂場掛名的那個帳號叫什麼——沒權限的人被告知「請聯繫誰」。
+    """店主的名字——沒權限的人被告知「請聯繫誰」，忙碌日那兩句也帶這個名字。
+
+    ★ 店主就是單一主持人模式的那位主持人（functions.SINGLE_GM_USER_ID）：
+      忙碌日說的是「那天那個人不接」，指的就是他。跟 LINE 訂場掛在誰名下無關。
 
     ★ 從 users 表讀，不寫在回覆文字的預設值裡。後端是每一家店共用的程式，
       預設值寫「請聯繫eli」的話，這句話也會被種進其他店家的資料庫。店家
       想寫死一個名字，直接 UPDATE line_template 那一列就好。
     """
-    cur.execute("SELECT name FROM users WHERE id = %s", (STORE_ACCOUNT_ID,))
+    cur.execute("SELECT name FROM users WHERE id = %s", (functions.SINGLE_GM_USER_ID,))
     row = cur.fetchone()
     name = (row[0] or "").strip() if row else ""
     # 名字空著時不要送出「請聯繫。」或「請聯繫None。」
@@ -171,11 +170,13 @@ def handle_command(cur, text: str, webhook_event_id: str, *,
     #   靠呼叫端 rollback，而這裡沒有 rollback，結果就是回覆說「已經有場次
     #   了」、資料庫卻多一筆。哪天 create_booking 又改回先寫後查，這裡要跟著
     #   補一道 SAVEPOINT。
+    # is_staff 已經確定這個 LINE 帳號綁定到啟用中的店家人員，這裡一定查得到。
+    owner_id = user_id_for(cur, sender)
     try:
         result = create_booking(
             cur,
             mmg_id=mmg_id,
-            player_id=STORE_ACCOUNT_ID,
+            player_id=owner_id,
             session_date=payload["date"],
             session_time=payload["time"],
             # single 模式下後端自己填主持人，這裡不表達意見。
@@ -237,8 +238,8 @@ def is_staff(cur, line_user_id: str | None) -> bool:
 
     ## 群組與私訊都限定身分
 
-    LINE 訂的場一律掛在店主名下（STORE_ACCOUNT_ID），所以能訂場的人必須是
-    店家自己人。私訊任何人加了好友都能傳；群組裡則是玩家也在——
+    LINE 訂的場掛在下指令的那位店家人員名下，所以能訂場的人必須是店家自己人、
+    而且綁定了系統帳號。私訊任何人加了好友都能傳；群組裡則是玩家也在——
     規則：玩家在群組 tag 也不能用；不是店家人員的訊息，不管內容
     一律回 no_permission 那句。
 
