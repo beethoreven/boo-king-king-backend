@@ -5,6 +5,8 @@ bind_google_account，理由見 db/schema.py 的 google_sub）。
 編號不一樣，不能因此登進原本那個人的帳號。
 
   - 第一次登入記下編號，之後同一個 Google 帳號照常登入
+  - 第一次記下時，那個 email 原本的 session（沒比對過 Google 帳號）全部撤銷；之後的
+    登入只比對，不登出本人其他裝置
   - 編號不同：403、不發 session、記下的編號不變、操作紀錄記一筆（連續試併成一列）
   - 停權的帳號一樣要比對（他們拿得到 session）
   - 兩個 Google 帳號同時第一次登入，只有一個記得進去
@@ -109,6 +111,32 @@ def test_the_first_login_binds_and_a_different_google_account_is_refused(client,
         assert kept_out not in whole, "操作紀錄只記帳號、代碼與結果，不記 email 與 Google 帳號編號"
 
 
+def test_the_first_binding_signs_out_sessions_from_before_the_account_was_bound(
+        client, app_module, url, monkeypatch):
+    """綁定上線之前就有的帳號：users 沒記 Google 帳號，之前發的 session 也沒暫放編號，
+    看不出是誰拿到的。主人第一次登入、記下編號時，那些 session 全部撤銷；之後的登入
+    只比對，不再登出本人其他裝置。"""
+    import tenancy
+    from auth_utils import sessions
+
+    email = "bind-legacy@shop.test"
+    _new_user(url, email)
+    with tenancy.use("shop-a"), psycopg.connect(url) as conn, conn.cursor() as cur:
+        before_binding = sessions.create_session(cur, email)   # 綁定上線之前發的
+        conn.commit()
+    assert client.get("/v/shop-a/auth/status", headers=_auth(before_binding)).status_code == 200
+
+    first = _login(client, app_module, monkeypatch, email, "legacy-owner").get_json()["session_token"]
+    assert _stored_sub(url, email) == "legacy-owner"
+    assert client.get("/v/shop-a/auth/status", headers=_auth(before_binding)).status_code == 401, \
+        "沒比對過 Google 帳號的 session，在帳號第一次記下編號時撤銷"
+
+    second = _login(client, app_module, monkeypatch, email, "legacy-owner").get_json()["session_token"]
+    status = {name: client.get("/v/shop-a/auth/status", headers=_auth(t)).status_code
+              for name, t in (("first", first), ("second", second))}
+    assert status == {"first": 200, "second": 200}, "記下之後的登入只比對，不登出本人其他裝置"
+
+
 def test_a_banned_account_is_checked_too(client, app_module, url, monkeypatch):
     """停權的帳號拿得到 session（他要看得到「已停權」），所以一樣要比對。"""
     email = "bind-banned@shop.test"
@@ -147,7 +175,7 @@ def test_two_google_accounts_signing_in_first_at_once_only_one_is_bound(app_modu
         t.start()
     for t in threads:
         t.join(10)
-    assert results == {"first": True, "second": False}
+    assert results == {"first": whitelist.Binding.FIRST, "second": whitelist.Binding.OTHER}
     assert _stored_sub(url, "bind-race@shop.test") == "sub-1"
 
 

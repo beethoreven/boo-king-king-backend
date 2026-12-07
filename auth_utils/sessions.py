@@ -269,7 +269,10 @@ def pending_google_sub(cur, token: str) -> str | None:
 # 一旦這個 email 有了帳號，它們就直接是這個帳號的 session——require_auth 只比 email，
 # 不會再比一次 Google 帳號。所以帳號一有主人，就要把不屬於他的那幾張撤銷：
 #   - 自助註冊：revoke_others_after_register（app.py 的 register）
-#   - 已經有帳號的人登入、比對通過：revoke_other_google_accounts（app.py 的 login）
+#   - 有帳號、但還沒記下 Google 帳號的人第一次登入（綁定上線之前就有的帳號、店家清掉
+#     綁定的帳號）：那個 email 名下全部撤銷（app.py 的 login，用 delete_sessions_for_email）。
+#     那些 session 都是還沒綁定時發的，看不出是誰的
+#   - 已經綁定的人登入、比對通過：revoke_other_google_accounts（app.py 的 login）
 #   - 管理員新增帳號、把 email 改成別的：那個 email 名下全部撤銷
 #     （admin_utils/users_admin.py，用 delete_sessions_for_email）
 
@@ -301,12 +304,13 @@ def revoke_others_after_register(cur, email: str, google_sub: str | None, *, kee
 
 
 def revoke_other_google_accounts(cur, email: str, google_sub: str) -> None:
-    """已經有帳號的人登入、Google 帳號比對通過（google_sub 是帳號記下的那一個）之後
+    """已經綁定的帳號登入、Google 帳號比對通過（google_sub 是帳號記下的那一個）之後
     呼叫：這個 email 名下還暫放著別的編號的 session 撤銷，其餘清掉暫放的編號。
+    第一次記下的那一次不走這裡，那時是全部撤銷（見上面）。
 
-    正常情況下一張都沒有：帳號有了主人的那一刻（註冊、管理員新增、改 email）就撤銷
-    過了。剩下的只會是剛好跟那一刻同時登入、晚一步寫進來的那幾張；有帳號之後發的
-    session 不暫放編號（見 create_session），所以暫放編號是 NULL 的不動。
+    正常情況下一張都沒有：帳號有了主人的那一刻（註冊、管理員新增、改 email、第一次
+    記下）就撤銷過了。剩下的只會是剛好跟那一刻同時登入、晚一步寫進來的那幾張；有帳號
+    之後發的 session 不暫放編號（見 create_session），所以暫放編號是 NULL 的不動。
     """
     email = email.lower().strip()
     cur.execute(

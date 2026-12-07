@@ -794,7 +794,7 @@ def login():
                         flush=True,
                     )
                     return jsonify({"error": "帳號資料剛好被修改，請再登入一次"}), 409
-                if not bound:
+                if bound is whitelist.Binding.OTHER:
                     audit.record_denied_in_tx(cur, user["id"], "user.google_mismatch")
                     conn.commit()
                     return jsonify({
@@ -802,7 +802,13 @@ def login():
                                  "如果你換了 Google 帳號，請聯絡店家。",
                         "code": "google_account_mismatch",
                     }), 403
-                sessions.revoke_other_google_accounts(cur, email, identity.sub)
+                if bound is whitelist.Binding.FIRST:
+                    # 這個帳號第一次記下 Google 帳號：這個 email 名下原本的 session 全部撤銷。
+                    # 它們都是還沒有綁定時發的（例如部署綁定之前、店家清掉綁定之前），沒比對過
+                    # Google 帳號，看不出是誰的。代價是本人其他裝置要再登入一次，只在記下的那一次。
+                    sessions.delete_sessions_for_email(cur, email)
+                else:
+                    sessions.revoke_other_google_accounts(cur, email, identity.sub)
 
             # 被停權的照樣發。他要能進到畫面看見「未授權」這件事本身——
             # 直接擋在登入頁只會讓他一直重登。每一支受保護的路由仍然會

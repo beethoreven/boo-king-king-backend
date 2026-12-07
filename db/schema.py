@@ -674,7 +674,8 @@ def _ensure_users(cur) -> None:
     #   的 update）；刪除帳號時也清掉（auth_utils/profile.py 的 delete_self）。
     # ★ 換了 Google 帳號、email 卻一樣的人（例如舊的 Google 帳號刪掉，用同一個公司信箱
     #   重開）會被擋在登入。店家確認是本人之後重新綁定：清掉綁定，並撤銷這個 email 的
-    #   session（不撤銷的話，舊的 Google 帳號登入過的裝置還能繼續用這個帳號）：
+    #   session（不撤銷的話，舊的 Google 帳號登入過的裝置要等本人重新登入、記下新的
+    #   編號時才會被登出，見 app.py 的 login）：
     #
     #       UPDATE users SET google_sub = NULL WHERE lower(email) = lower('那個人的 email');
     #       DELETE FROM sessions WHERE lower(email) = lower('那個人的 email');

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import enum
 import os
 import threading
 import time
@@ -162,31 +163,42 @@ def invalidate(email: str | None = None) -> None:
             cache.pop(email.lower().strip(), None)
 
 
-def bind_google_account(cur, user: dict, google_sub: str) -> bool | None:
+class Binding(enum.Enum):
+    """bind_google_account 的結果。"""
+
+    FIRST = "first"   # 這個帳號還沒記下 Google 帳號，這次記下了
+    SAME = "same"     # 本來記的就是這個 Google 帳號
+    OTHER = "other"   # 不是這個帳號綁定的 Google 帳號
+
+
+def bind_google_account(cur, user: dict, google_sub: str) -> Binding | None:
     """登入時：這個帳號第一次登入就記下 Google 帳號的編號，之後要一樣才算數。
 
-    回傳 True（記下了，或本來記的就是這個）、False（不是這個帳號綁定的 Google 帳號），
-    或 None：讀到帳號之後、記下之前，管理員剛好把這個帳號的 email 改掉了。
+    回傳 Binding，或 None：讀到帳號之後、記下之前，管理員剛好把這個帳號的 email
+    改掉了。呼叫端要分得出 FIRST 與 SAME：第一次記下時，這個 email 名下原本的
+    session 都沒比對過 Google 帳號，要全部撤銷（見 app.py 的 login）。
 
     為什麼要多這一道、什麼時候清掉重記，見 db/schema.py 的 google_sub。
 
-    ★ 先記下來的算數：一句 UPDATE 同時「沒有就記、有就讀回來」。兩個不同的
-      Google 帳號同時第一次登入，只有一個記得進去（第二個等第一個的列鎖，再讀到
-      它記下的編號），另一個被擋下。
+    ★ 先鎖住這一列再讀（FOR UPDATE）：兩個不同的 Google 帳號同時第一次登入，第二個
+      要等第一個 commit，讀到的是第一個記下的編號，被擋下。沒有這把鎖的話，兩個都
+      讀到「還沒記」、都以為自己是第一次，後寫的蓋掉先寫的。
     ★ 不自動改綁：編號不一樣就是不同的 Google 帳號，就算 email 一樣。
     ★ 除了 id，email 也要還是登入時讀到的那一個。管理員改 email 會清空綁定；只比 id
       的話，等列鎖的這一句會在改完之後執行，把舊 email 的 Google 帳號記到這個已經
       換了 email 的帳號上，新 email 的主人反而登不進來。
     """
     cur.execute(
-        "UPDATE users SET google_sub = COALESCE(google_sub, %s) "
-        "WHERE id = %s AND lower(email) = lower(%s) RETURNING google_sub",
-        (google_sub, user["id"], user["email"]),
+        "SELECT google_sub FROM users WHERE id = %s AND lower(email) = lower(%s) FOR UPDATE",
+        (user["id"], user["email"]),
     )
     row = cur.fetchone()
     if row is None:
         return None
-    return row[0] == google_sub
+    if row[0] is None:
+        cur.execute("UPDATE users SET google_sub = %s WHERE id = %s", (google_sub, user["id"]))
+        return Binding.FIRST
+    return Binding.SAME if row[0] == google_sub else Binding.OTHER
 
 
 def register_self(cur, email: str, data: dict, *, google_sub: str | None = None) -> dict:

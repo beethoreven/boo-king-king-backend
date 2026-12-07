@@ -36,7 +36,7 @@ boo-king-king/                 ← meta repo（不部署）
    （每日、每週批次）
 ```
 
-登入：Google 只在 `/auth/login` 驗一次身分，換成這個系統自己簽發的 session token，之後每個請求都帶它。資料庫只存 token 的 SHA-256，資料庫外流也不能直接拿來登入。每個帳號第一次登入時記下 Google 帳號的編號，之後 email 對了、編號也要一樣才能登入，所以 email 換了主人（例如公司信箱發給別人）也登不進原本那個帳號。session 閒置 `SESSION_IDLE_DAYS` 天才失效，每次使用重新計時。帳號狀態與角色則是每個請求都重查（快取 `AUTH_CACHE_TTL_SECONDS` 秒），所以停用帳號幾十秒內就生效，不靠 token 早點過期。
+登入：Google 只在 `/auth/login` 驗一次身分，換成這個系統自己簽發的 session token，之後每個請求都帶它。資料庫只存 token 的 SHA-256，資料庫外流也不能直接拿來登入。每個帳號第一次登入時記下 Google 帳號的編號，之後 email 對了、編號也要一樣才能登入，所以 email 換了主人（例如公司信箱發給別人）也登不進原本那個帳號。記下的那一刻，這個 email 原本在其他裝置上的登入會一起登出（那些登入沒比對過 Google 帳號），本人再登入一次即可。session 閒置 `SESSION_IDLE_DAYS` 天才失效，每次使用重新計時。帳號狀態與角色則是每個請求都重查（快取 `AUTH_CACHE_TTL_SECONDS` 秒），所以停用帳號幾十秒內就生效，不靠 token 早點過期。
 
 ### 一個服務服務好幾家店
 
@@ -372,7 +372,7 @@ Browser ──▶ Cloudflare (static frontend files)
    (daily and weekly batches)
 ```
 
-Sign-in: Google verifies the user's identity once, at `/auth/login`, in exchange for a session token issued by this system, which every later request carries. The database stores only each token's SHA-256, so a leaked copy of the database cannot be used to sign in. Each account records its Google account ID at first sign-in, and later sign-ins must match it as well as the email, so an email address that changes hands (a company mailbox reassigned to someone else, say) cannot sign in to the original account. A session expires after `SESSION_IDLE_DAYS` idle days, the clock restarting on every use. Account status and role, by contrast, are re-checked on every request (cached for `AUTH_CACHE_TTL_SECONDS` seconds), so deactivating an account takes effect within seconds instead of relying on tokens expiring early.
+Sign-in: Google verifies the user's identity once, at `/auth/login`, in exchange for a session token issued by this system, which every later request carries. The database stores only each token's SHA-256, so a leaked copy of the database cannot be used to sign in. Each account records its Google account ID at first sign-in, and later sign-ins must match it as well as the email, so an email address that changes hands (a company mailbox reassigned to someone else, say) cannot sign in to the original account. When the ID is recorded, the email's existing sign-ins on other devices are signed out (they were never checked against a Google account); the owner just signs in again. A session expires after `SESSION_IDLE_DAYS` idle days, the clock restarting on every use. Account status and role, by contrast, are re-checked on every request (cached for `AUTH_CACHE_TTL_SECONDS` seconds), so deactivating an account takes effect within seconds instead of relying on tokens expiring early.
 
 ### One Service, Many Venues
 
