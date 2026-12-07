@@ -8,7 +8,7 @@
 # 改了這個檔案、或重產了 requirements.txt 之後，重新產生：
 #
 #   ./.venv/bin/uv pip compile requirements-dev.in --universal --generate-hashes \
-#       --python-version 3.14 -c requirements.txt -o requirements-dev.txt
+#       --python-version 3.15 -c requirements.txt -o requirements-dev.txt
 #
 # ★ -c requirements.txt 讓正式環境那些套件的版本跟鎖檔一模一樣——本機測過的就是
 #   Render 會裝的那一份。

@@ -315,8 +315,8 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 改了 `requirements.in` 或 `requirements-dev.in` 之後，兩份鎖檔都要重新產生（指令也寫在兩個 `.in` 檔的開頭）。下面是「全部升到最新正式版」的版本；拿掉 `--upgrade` 就是只補新加的套件、已鎖的版本盡量不動：
 
 ```bash
-./.venv/bin/uv pip compile requirements.in --universal --generate-hashes --python-version 3.14 --upgrade -o requirements.txt
-./.venv/bin/uv pip compile requirements-dev.in --universal --generate-hashes --python-version 3.14 -c requirements.txt --upgrade -o requirements-dev.txt
+./.venv/bin/uv pip compile requirements.in --universal --generate-hashes --python-version 3.15 --upgrade -o requirements.txt
+./.venv/bin/uv pip compile requirements-dev.in --universal --generate-hashes --python-version 3.15 -c requirements.txt --upgrade -o requirements-dev.txt
 ./.venv/bin/uv pip sync requirements-dev.txt --python .venv/bin/python
 ./.venv/bin/python -m pytest
 ```
@@ -328,7 +328,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 ```bash
 ./.venv/bin/pip download -r requirements.txt --only-binary=:all: \
   --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
-  --python-version 3.14 --implementation cp --abi cp314 --abi abi3 --abi none -d "$(mktemp -d)"
+  --python-version 3.15 --implementation cp --abi cp315 --abi abi3 --abi none -d "$(mktemp -d)"
 ```
 
 全部下載成功就代表 Render 不需要從原始碼編譯任何套件。
@@ -652,8 +652,8 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 After editing `requirements.in` or `requirements-dev.in`, regenerate both lock files (the commands are also at the top of each `.in` file). Below is the "upgrade everything to the latest release" form; without `--upgrade` it only adds new packages and keeps already-pinned versions where it can:
 
 ```bash
-./.venv/bin/uv pip compile requirements.in --universal --generate-hashes --python-version 3.14 --upgrade -o requirements.txt
-./.venv/bin/uv pip compile requirements-dev.in --universal --generate-hashes --python-version 3.14 -c requirements.txt --upgrade -o requirements-dev.txt
+./.venv/bin/uv pip compile requirements.in --universal --generate-hashes --python-version 3.15 --upgrade -o requirements.txt
+./.venv/bin/uv pip compile requirements-dev.in --universal --generate-hashes --python-version 3.15 -c requirements.txt --upgrade -o requirements-dev.txt
 ./.venv/bin/uv pip sync requirements-dev.txt --python .venv/bin/python
 ./.venv/bin/python -m pytest
 ```
@@ -665,7 +665,7 @@ Confirm that every package has a ready-made build for Render (Linux x86_64) and 
 ```bash
 ./.venv/bin/pip download -r requirements.txt --only-binary=:all: \
   --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
-  --python-version 3.14 --implementation cp --abi cp314 --abi abi3 --abi none -d "$(mktemp -d)"
+  --python-version 3.15 --implementation cp --abi cp315 --abi abi3 --abi none -d "$(mktemp -d)"
 ```
 
 If every download succeeds, Render will not need to compile any package from source.
