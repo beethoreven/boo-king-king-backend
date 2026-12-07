@@ -159,7 +159,8 @@ def test_settings_and_functions_are_read_per_store(app_module):
     assert results["shop-b"] == [("assign", "B店")]
 
 
-def test_mail_carries_its_store_and_sender(app_module):
+def test_mail_carries_its_store_and_sender(app_module, tokens):
+    # tokens：種好兩家店的資料，包括必填的 site_url、sender_email——沒填的店家 build 會擋下。
     import notifications
     import tenancy
     from db.connection import pool

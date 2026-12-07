@@ -116,6 +116,38 @@ def invalidate() -> None:
     _tpl_cache.invalidate()
 
 
+# 每家店一定要自己填、沒有預設值的設定（見 db/schema.py 的 _ensure_settings）。
+# 缺任何一個，這家店的通知信一律不寄：site_url 是信裡按鈕的目標，sender_email
+# 是寄件人。用錯的值寄出去，信照樣送得到、Brevo 也不會報錯，只有收信的人會發現；
+# 不寄、而且說清楚缺什麼，才看得見。
+REQUIRED_SETTINGS = ("site_url", "sender_email")
+
+
+def missing_settings(values: dict) -> list[str]:
+    """values（settings 的內容）裡還沒填的必填設定。"""
+    return [k for k in REQUIRED_SETTINGS if not (values.get(k) or "").strip()]
+
+
+def unconfigured_warning(store_id: str, missing: list[str]) -> str:
+    """缺必填設定時給人看的那一行：缺什麼、後果、怎麼補。啟動時與寄信時共用。"""
+    return (
+        f"店家 {store_id} 的 settings 還沒填 {'、'.join(missing)}，通知信一律不寄。"
+        f"到這家店的資料庫執行 UPDATE settings SET value = '…' WHERE key = '{missing[0]}';"
+        f"（每個欄位一行，見 README 上線 SOP 的 H 步），最多 "
+        f"{int(_ROW_TTL_SECONDS // 60)} 分鐘生效。"
+    )
+
+
+def startup_warning(cur) -> str | None:
+    """啟動時用：目前這家店缺必填設定就回那一行警告，都填了回 None。
+
+    直接查表、不經過快取——經過快取的話，啟動時讀到的空值會在快取裡一直
+    留到過期，填好之後還要多等一輪。
+    """
+    missing = missing_settings(_load_settings(cur))
+    return unconfigured_warning(tenancy.current().id, missing) if missing else None
+
+
 # ── 代入變數 ────────────────────────────────────────────────────
 
 _HOLE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
@@ -257,7 +289,8 @@ class Message:
 
 
 def build(cur, key: str, recipients: list[dict], values: dict) -> Message | None:
-    """組一封信。任何一個條件不成立就回 None（沒有收件人、範本關掉、缺範本）。
+    """組一封信。任何一個條件不成立就回 None（沒有收件人、範本關掉、缺範本、
+    店家的必填設定還沒填）。
 
     收件人是 [{"email", "name"}]；呼叫端負責篩過角色開關。
     """
@@ -267,6 +300,10 @@ def build(cur, key: str, recipients: list[dict], values: dict) -> Message | None
     if tpl is None or not tpl["enabled"]:
         return None
     values = {**settings(cur), **values}
+    missing = missing_settings(values)
+    if missing:
+        log.warning("%s（這次是「%s」）", unconfigured_warning(tenancy.current().id, missing), key)
+        return None
     # 算在這裡而不是讓每個觸發點各自傳：build() 是每一封信都會經過的地方，
     # 所以 link 不可能漏掉。理由跟 default_templates._btn() 把警語綁在按鈕
     # 上是同一個——會漏掉而且漏了不會有人發現的事，要放在共用的那一層。
