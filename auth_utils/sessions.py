@@ -5,8 +5,11 @@
 長效憑證，等於整個工作階段每小時被打斷一次；對預約系統來說，最糟的觸發時機是玩家填完資料、按下送出的那一刻。
 
 設計：
-- token 是隨機不透明字串（secrets.token_hex，不是 JWT），前端不需要、
-  也不應該嘗試解析它。
+- token 是隨機字串加上這家店的簽章（見下方「token 的形狀與簽章」），不是
+  JWT，前端不需要、也不應該嘗試解析它。
+- 資料庫只存 token 的 SHA-256（sessions 表的 token_hash），不存原文：資料庫
+  的備份、匯出或查詢結果外流時，拿到的值不能直接拿來登入。token 有 160 位元
+  的亂數，不必加鹽或用慢雜湊——那是給人選的、猜得到的密碼用的。
 - 「滑動式」有效期：每次成功查驗都把 last_seen_at 更新成現在，只要使用者
   還有在用（不管多久用一次）就不會過期；連續 SESSION_IDLE_DAYS 天完全沒有
   任何請求才真的過期。這讓「不要在使用中途登出使用者」成為結構上的保證。
@@ -59,9 +62,10 @@ class _TokenState:
     __slots__ = ("last_touched", "resolved")
 
     def __init__(self) -> None:
-        # token → 上次真的寫 last_seen_at 的時間
+        # 兩份都用 token 的雜湊當鍵（見 hash_token）。
+        # 雜湊 → 上次真的寫 last_seen_at 的時間
         self.last_touched: dict[str, float] = {}
-        # token → (到期時間, email)，見下方「token → email 的解析快取」
+        # 雜湊 → (到期時間, email)，見下方「token → email 的解析快取」
         self.resolved: dict[str, tuple[float, str]] = {}
 
 
@@ -91,7 +95,7 @@ _RESOLVE_TTL_SECONDS = float(os.environ.get("SESSION_CACHE_TTL_SECONDS", "3"))
 # ── token 的形狀與簽章 ───────────────────────────────────────
 #
 # token = 40 個十六進位亂數 + 24 個十六進位的 HMAC 標籤，共 64 個小寫十六進位
-# 字元（跟原本 secrets.token_hex(32) 一樣長，sessions 表不用改）。
+# 字元（跟原本 secrets.token_hex(32) 一樣長）。
 #
 # ★ 為什麼要簽章（2026-10-25 加上）：查驗 token 一定要
 #   連資料庫，而**連線本身**就會把那家店的 Neon 叫醒、至少醒 5 分鐘。原本只檢查
@@ -133,6 +137,15 @@ def is_authentic(token: str | None) -> bool:
     return hmac.compare_digest(tag, _tag(random_part))
 
 
+def hash_token(token: str) -> str:
+    """資料庫裡存、查的都是這個值，不是 token 原文（理由見檔案開頭）。
+
+    行程內的兩份字典也用它當鍵：create_session 擠掉的那幾張，資料庫只回得出
+    雜湊，鍵不一樣就清不掉。
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 # 同一個 email 最多同時有幾張有效的 session。
 #
 # ★ 為什麼要有上限：每次登入都會多一列，舊的要閒置 SESSION_IDLE_DAYS 天才會清掉。
@@ -153,24 +166,25 @@ def create_session(cur, email: str) -> str:
     email = email.lower().strip()
     random_part = secrets.token_hex(_RANDOM_HEX // 2)
     token = random_part + _tag(random_part)
+    token_hash = hash_token(token)
     cur.execute(
-        "INSERT INTO sessions (token, email) VALUES (%s, %s)",
-        (token, email),
+        "INSERT INTO sessions (token_hash, email) VALUES (%s, %s)",
+        (token_hash, email),
     )
     # 新的這張明確排除在外，其餘留最近用過的 MAX-1 張。
     # ★ 不能靠「新的這張 last_seen_at 最新」：欄位預設值是 NOW()，那是交易開始的時間，
     #   同一個交易裡發的幾張時間一模一樣，排序打平時誰被刪是隨機的。
     cur.execute(
         """
-        DELETE FROM sessions WHERE token IN (
-            SELECT token FROM sessions
-             WHERE lower(email) = %(email)s AND token <> %(new)s
+        DELETE FROM sessions WHERE token_hash IN (
+            SELECT token_hash FROM sessions
+             WHERE lower(email) = %(email)s AND token_hash <> %(new)s
              ORDER BY last_seen_at DESC, created_at DESC
             OFFSET %(keep)s
         )
-        RETURNING token
+        RETURNING token_hash
         """,
-        {"email": email, "new": token, "keep": MAX_SESSIONS_PER_EMAIL - 1},
+        {"email": email, "new": token_hash, "keep": MAX_SESSIONS_PER_EMAIL - 1},
     )
     for (evicted,) in cur.fetchall():
         _forget(evicted)
@@ -185,10 +199,11 @@ def resolve_cached(token: str | None) -> str | None:
     """
     if not token or _RESOLVE_TTL_SECONDS <= 0:
         return None
+    key = hash_token(token)
     state = _tokens.get()
     now = time.monotonic()
     with _touch_lock:
-        hit = state.resolved.get(token)
+        hit = state.resolved.get(key)
         return hit[1] if hit is not None and hit[0] > now else None
 
 
@@ -204,15 +219,16 @@ def resolve_session(cur, token: str | None) -> str | None:
     # 呼叫點忘了，至少不會拿偽造的 token 去查資料庫。
     if not is_authentic(token):
         return None
+    token_hash = hash_token(token)
 
     # 有效性判斷交給資料庫做（欄位是 TIMESTAMPTZ），不要撈回 Python 再比對——
     # 那樣得處理字串解析與時區，而且會把「現在幾點」這件事分散到兩個地方。
     cur.execute(
         """
         SELECT email, last_seen_at > NOW() - make_interval(days => %s) AS fresh
-          FROM sessions WHERE token = %s
+          FROM sessions WHERE token_hash = %s
         """,
-        (SESSION_IDLE_DAYS, token),
+        (SESSION_IDLE_DAYS, token_hash),
     )
     row = cur.fetchone()
     if row is None:
@@ -220,34 +236,34 @@ def resolve_session(cur, token: str | None) -> str | None:
 
     email, fresh = row
     if not fresh:
-        cur.execute("DELETE FROM sessions WHERE token = %s", (token,))
-        _forget(token)
+        cur.execute("DELETE FROM sessions WHERE token_hash = %s", (token_hash,))
+        _forget(token_hash)
         return None
 
-    _maybe_touch(cur, token)
+    _maybe_touch(cur, token_hash)
     if _RESOLVE_TTL_SECONDS > 0:
         state = _tokens.get()
         with _touch_lock:
-            state.resolved[token] = (time.monotonic() + _RESOLVE_TTL_SECONDS, email)
+            state.resolved[token_hash] = (time.monotonic() + _RESOLVE_TTL_SECONDS, email)
     return email
 
 
-def _maybe_touch(cur, token: str) -> None:
+def _maybe_touch(cur, token_hash: str) -> None:
     state = _tokens.get()
     now = time.monotonic()
     with _touch_lock:
-        if now - state.last_touched.get(token, 0.0) < _TOUCH_MIN_INTERVAL_SECONDS:
+        if now - state.last_touched.get(token_hash, 0.0) < _TOUCH_MIN_INTERVAL_SECONDS:
             return
-        state.last_touched[token] = now
-    cur.execute("UPDATE sessions SET last_seen_at = NOW() WHERE token = %s", (token,))
+        state.last_touched[token_hash] = now
+    cur.execute("UPDATE sessions SET last_seen_at = NOW() WHERE token_hash = %s", (token_hash,))
 
 
-def _forget(token: str) -> None:
+def _forget(token_hash: str) -> None:
     """忘掉這張 token 的所有行程內狀態（目前這家店的）。登出與過期都會走到這裡。"""
     state = _tokens.get()
     with _touch_lock:
-        state.last_touched.pop(token, None)
-        state.resolved.pop(token, None)
+        state.last_touched.pop(token_hash, None)
+        state.resolved.pop(token_hash, None)
 
 
 def delete_session(cur, token: str | None) -> None:
@@ -255,8 +271,9 @@ def delete_session(cur, token: str | None) -> None:
     本來就已經成立，回報失敗只會讓前端多寫一段沒意義的錯誤處理。"""
     if not is_authentic(token):
         return
-    cur.execute("DELETE FROM sessions WHERE token = %s", (token,))
-    _forget(token)
+    token_hash = hash_token(token)
+    cur.execute("DELETE FROM sessions WHERE token_hash = %s", (token_hash,))
+    _forget(token_hash)
 
 
 def delete_sessions_for_email(cur, email: str) -> int:
@@ -264,14 +281,14 @@ def delete_sessions_for_email(cur, email: str) -> int:
     而不是等權限快取 TTL 過期。回傳撤銷了幾張。"""
     target = email.lower().strip()
     cur.execute("DELETE FROM sessions WHERE lower(email) = %s", (target,))
-    # 解析快取是 token → email，所以要掃過去找出屬於這個帳號的每一張。
+    # 解析快取是（token 的雜湊）→ email，所以要掃過去找出屬於這個帳號的每一張。
     # 快取很小（只有近幾秒活躍過的 token），掃描的成本可以忽略；漏掉的
     # 代價則是被停用的人在 TTL 內還能通過查驗。
     state = _tokens.get()
     with _touch_lock:
-        for tok in [t for t, (_exp, mail) in state.resolved.items() if mail == target]:
-            state.resolved.pop(tok, None)
-            state.last_touched.pop(tok, None)
+        for key in [k for k, (_exp, mail) in state.resolved.items() if mail == target]:
+            state.resolved.pop(key, None)
+            state.last_touched.pop(key, None)
     return cur.rowcount
 
 

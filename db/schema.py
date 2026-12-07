@@ -45,8 +45,12 @@ _locks = tenancy.PerTenant(threading.Lock)
 
 
 def _existing_columns(cur, table: str) -> set[str]:
+    # 只看目前的 schema：別的 schema 裡有同名的表（例如手動備份的一份）時，
+    # 不能把它的欄位當成這張表的。
     cur.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = %s", (table,)
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = %s",
+        (table,),
     )
     return {row[0] for row in cur.fetchall()}
 
@@ -306,9 +310,10 @@ def _ensure_sessions(cur) -> None:
 
     對預約系統來說，最糟的觸發時機是玩家填完資料、按下送出的那一刻。
 
-    token 是 secrets.token_hex(32) 產生的隨機字串，不是 JWT——前端不需要
-    解析它的內容，只需要原樣帶回來。不可解析反而是優點：沒有人會想從裡面
-    讀權限資訊，權限一律當場查資料庫。
+    token 是隨機字串加上簽章（見 auth_utils/sessions.py），不是 JWT——前端
+    不需要解析它的內容，只需要原樣帶回來。不可解析反而是優點：沒有人會想
+    從裡面讀權限資訊，權限一律當場查資料庫。這張表只存 token 的 SHA-256
+    （token_hash），不存原文，理由見 auth_utils/sessions.py 開頭。
 
     有效期是「滑動窗口」：每次成功查驗都更新 last_seen_at，只有連續
     SESSION_IDLE_DAYS 天完全沒有任何請求才過期，不是固定時鐘到點就失效。
@@ -317,15 +322,61 @@ def _ensure_sessions(cur) -> None:
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS sessions (
-            token TEXT PRIMARY KEY,
+            token_hash TEXT PRIMARY KEY,
             email TEXT NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """
     )
+    _hash_plaintext_session_tokens(cur)
     # 「把某個使用者的所有 session 一次撤銷」會用到（停用帳號時）
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sessions_email ON sessions (email)")
+
+
+def _hash_plaintext_session_tokens(cur) -> None:
+    """舊版的 sessions 表直接存 token 原文（欄位叫 token）：把每一列原地換成
+    雜湊，欄位改名成 token_hash。
+
+    ★ 只換那一欄，其他欄位不動：已經登入的人不用重新登入，閒置多久過期也照舊
+      （created_at、last_seen_at 原封不動）。
+    ★ 欄位改名就是「換過了」的記號：只有欄位還叫 token 的表才換，所以重跑
+      不會把雜湊再雜湊一次（那會讓所有人一起被登出）。換值與改名在同一個
+      交易裡，不會停在換了一半；多個 worker 同時開機由 ensure_schema 開頭的
+      advisory lock 排隊。
+    ★ 先鎖住整張表再讀：讀完到改名之間，還沒停的舊行程不能再寫進一筆原文
+      （那一筆不會被換到，原文留在表裡，那個人下一次請求就被登出）。改名本來
+      就要這把鎖，只是提早拿。
+    ★ 刻意改名、不沿用 token 這個欄位名：部署切換的那幾十秒，還沒停的舊行程
+      找不到 token 欄位會回 500。欄位名不變的話，它會拿原文去比雜湊、回 401，
+      而前端收到 401 會清掉存著的登入憑證，正在用的人全部被登出。收到 500 的話
+      憑證還在：那幾十秒裡打開頁面的人會先看到登入畫面，切換完重新整理就回來了
+      （那時按登入、剛好打到舊行程的話，那一次登入會失敗）。
+    ★ 切換的那一刻，舊行程的請求跟這段遷移會搶 users、sessions 兩張表的鎖，
+      極少數情況下會死結，Postgres 會中止其中一邊：中止的是舊行程的請求，就是
+      一次 500；中止的是遷移，這次部署就開不起來（Render 會留著舊版本），再
+      部署一次即可。
+    ★ 換過之後不能退回這之前的版本：舊程式找不到 token 欄位，登入整個壞掉。
+      真的要退，要先把欄位名改回 token，而且每個人都要重新登入一次（雜湊
+      換不回原文）。
+    """
+    if "token" not in _existing_columns(cur, "sessions"):
+        return
+    # 放在函式裡 import：只有這段遷移用得到，資料層不必在載入時就依賴登入層。
+    from auth_utils.sessions import hash_token
+
+    cur.execute("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+    cur.execute("SELECT token FROM sessions")
+    tokens = [row[0] for row in cur.fetchall()]
+    cur.executemany(
+        "UPDATE sessions SET token = %s WHERE token = %s",
+        [(hash_token(t), t) for t in tokens],
+    )
+    cur.execute("ALTER TABLE sessions RENAME COLUMN token TO token_hash")
+    print(
+        f"[schema] 店家 {tenancy.current().id}：{len(tokens)} 筆登入 session 改成只存雜湊",
+        flush=True,
+    )
 
 
 def _ensure_abuse_log(cur) -> None:
