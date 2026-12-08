@@ -18,6 +18,5 @@
 
 -r requirements.in
 pytest
-pyflakes
 # 產生上面兩份鎖檔用的工具（指令見各自的 .in 檔開頭）。
 uv

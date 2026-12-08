@@ -321,11 +321,6 @@ def current() -> Tenant:
     return tenant
 
 
-def current_or_none() -> Tenant | None:
-    """給「沒有店家也合理」的地方用（例如 /api/health、log 標記）。"""
-    return _current.get()
-
-
 def activate(tenant: Tenant | None) -> contextvars.Token:
     """設定目前的店家，回傳還原用的 token。給 app.py 的請求開頭／結尾用。"""
     return _current.set(tenant)

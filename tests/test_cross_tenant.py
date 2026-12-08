@@ -244,7 +244,7 @@ def test_store_is_cleared_after_each_request(client):
     client.get("/v/shop-a/api/ready", headers={"X-Job-Token": STORES["shop-a"]["job_token"]})
     # Flask 的測試客戶端跟測試跑在同一條執行緒——請求結束後這條執行緒上
     # 不該還留著 A 店。gunicorn 的執行緒會被重複使用，留著就會漏給下一個請求。
-    assert tenancy.current_or_none() is None
+    assert tenancy._current.get() is None
 
 
 def test_no_store_means_no_database_and_no_cache(app_module):
