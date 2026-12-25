@@ -55,6 +55,7 @@ import notifications  # noqa: E402
 import notify_events  # noqa: E402
 import intro_public  # noqa: E402
 import ip_limit  # noqa: E402
+import publish  # noqa: E402
 from auth_utils import ip_guard  # noqa: E402
 from redact import RedactingFormatter, redact_secrets  # noqa: E402
 
@@ -272,8 +273,9 @@ def _select_tenant():
         }), 403
 
     # 預檢（OPTIONS）不算：它不做事，而且被擋下來的話，瀏覽器只會說跨來源錯誤，前端連
-    # 「等一下再試」都不知道。
-    if _MAX_IN_FLIGHT and request.method != "OPTIONS":
+    # 「等一下再試」都不知道。驗票券也不算：它是另一個請求做到一半在等的，算進去的話，
+    # 幾個人同時存檔就會互相等。
+    if _MAX_IN_FLIGHT and request.method != "OPTIONS" and request.path != "/api/publish/verify":
         slots = _in_flight.get()
         if not slots.acquire(blocking=False):
             return _busy("busy")
@@ -359,6 +361,9 @@ for _t in tenancy.all_tenants():
             _unconfigured = notifications.startup_warning(_cur)
         if _unconfigured:
             print(f"[warn] {_unconfigured}", flush=True)
+
+# 部署前就有的、上次沒放成功的簡介內容，在背景補到前端站（見 publish.py）。
+publish.start_boot_sync()
 
 
 def bad_request(message: str):
@@ -726,7 +731,8 @@ def idle_gap_stats():
     if error:
         return error
     return jsonify({**idle_gap.stats(), "slot_cache": slot_cache.stats(),
-        "notifications": notifications.stats(), "intro": intro_public.stats()})
+        "notifications": notifications.stats(), "intro": intro_public.stats(),
+        "publish": publish.stats()})
 
 
 @app.get("/api/ready")
@@ -2080,8 +2086,8 @@ def _admin_write(fn):
                     conn.rollback()
                     return jsonify({"error": str(exc)}), 400
                 conn.commit()
-        # commit 之後才做的事（例如清快取）。在 commit 前清的話，中間那一瞬間
-        # 進來的讀取會把舊資料重新放回快取。
+        # commit 之後才做的事（例如把簡介推到前端站）。在 commit 前做的話，別的連線
+        # 還看不到這次的修改，推出去的會是舊的。
         for after in g.after_commit:
             after()
         # ★ commit 成功才送。被包住的路由把要發的通知放進 g.outbox，
@@ -2234,9 +2240,9 @@ def admin_list_mmg():
 @require_role(1, action="mmg.update")
 @_admin_write
 def admin_update_mmg(cur, body, mmg_id: int):
-    # 名稱、價錢、上下架都會出現在公開的簡介頁上（見 intro_public.invalidate）。
-    # commit 之後才清（_admin_write 的 after_commit），理由見那裡。
-    g.after_commit.append(intro_public.invalidate)
+    # 名稱、價錢、上下架都會出現在公開的簡介頁上（見 publish.py）。commit 之後才推
+    # （_admin_write 的 after_commit），理由見那裡。
+    g.after_commit.append(publish.after_change)
     before = mmg_admin.get(cur, mmg_id)
     changed = mmg_admin.update(cur, mmg_id, body)
     schedule_changed = _save_schedule(cur, mmg_id, body)
@@ -2256,7 +2262,7 @@ def admin_update_mmg(cur, body, mmg_id: int):
 @require_role(1, action="mmg.create")
 @_admin_write
 def admin_create_mmg(cur, body):
-    g.after_commit.append(intro_public.invalidate)   # 同上：「找不到這齣」的結果也有快取
+    g.after_commit.append(publish.after_change)
     new_id = mmg_admin.create(cur, body)
     _save_schedule(cur, new_id, body)
     bookings_db.check_deposit_coverage(cur, new_id)  # 同上
@@ -2266,116 +2272,36 @@ def admin_create_mmg(cur, body):
 
 # ── 劇本簡介頁（公開，不用登入）──────────────────────────────────
 #
-# 內容與規則見 db/intro.py，防攻擊見 intro_public.py。前端網址是
-# https://<店家前端>/mmg/<id>（Cloudflare 的 _redirects 把它導到首頁，由前端畫）。
+# 內容與規則見 db/intro.py。訪客看到的內容與圖片在前端站上（存檔時推過去，見
+# publish.py），不經過這個後端；這裡不用登入的只有下面兩支，都不碰資料庫、不回內容。
 
 
-def _rate_limited(kind: str):
-    """公開簡介頁的限流。通過回 (None, ip, 原始標頭)，被擋回 (429 回應, ...)。"""
-    ip, chain = ip_limit.client_ip(request)
-    retry = intro_public.check_rate(ip, kind)
-    if retry is None:
-        return None, ip, chain
-    resp = jsonify({"error": "請求過於頻繁，請稍候再試"})
-    resp.headers["Retry-After"] = str(retry)
-    return (resp, 429), ip, chain
+@app.post("/api/publish/verify")
+def publish_verify():
+    """前端站的 Worker 收到一份要公開的內容，回來問這張票券是不是我們發的（見 publish.py）。
 
-
-def _db_budget_exhausted():
-    """今天的資料庫查詢額度用完了就回 503（見 intro_public 的第 5 點），否則 None。"""
-    retry = intro_public.take_db_budget()
-    if retry is None:
-        return None
-    resp = jsonify({"error": "簡介頁今天的讀取量已達上限，請明天再試"})
-    resp.headers["Retry-After"] = str(retry)
-    return resp, 503
-
-
-def _flush_intro_views() -> None:
-    """把暫存的瀏覽紀錄寫進資料庫。失敗就放回去，下一次再寫——紀錄不該讓
-    看簡介的人看到錯誤。"""
-    rows = intro_public.take_views()
-    if not rows:
-        return
-    try:
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                intro_db.insert_views(cur, rows)
-                conn.commit()
-    except Exception as exc:  # noqa: BLE001 - 觀測用的旁支
-        intro_public.give_back(rows)
-        app.logger.warning("簡介頁瀏覽紀錄寫入失敗：%s", exc)
-
-
-@app.get("/api/public/mmg/<int:mmg_id>")
-def public_intro(mmg_id: int):
-    """簡介頁的內容。不用登入，下架的劇本不回（見 db/intro.py）。
-
-    ★ 快取命中就完全不碰資料庫（見 intro_public.py 開頭：公開頁面最大的風險是
-      被拿來叫醒資料庫）。找不到的結果也快取，亂猜編號一樣打不到資料庫。
+    ★ 純運算。不限流：問的人固定是那幾個 Worker，而它們跟別人的 Worker 共用同一個來源
+      位址，照來源限流的話別人可以讓我們的一直被擋。
     """
-    limited, ip, chain = _rate_limited("intro")
-    if limited:
-        return limited
-    payload = intro_public.cached_intro(mmg_id)
-    if payload is intro_public.MISS:
-        busy = _db_budget_exhausted()
-        if busy:
-            return busy
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                payload = intro_db.get_public(cur, mmg_id)
-                # 同一條連線把這一齣的圖全部撈進快取（intro_public 第 2 點）：
-                # 接下來瀏覽器要的封面與角色圖就不必再各查一次資料庫。
-                images = intro_db.public_images(cur, mmg_id) if payload else []
-        intro_public.store_intro(mmg_id, payload)
-        for key, data in images:
-            intro_public.store_image(key, data)
-    if payload is None:
-        return jsonify({"error": "找不到這個劇本"}), 404
-    if intro_public.record_view(mmg_id, ip, chain, request.headers.get("User-Agent", "")):
-        _flush_intro_views()
-    resp = jsonify(payload)
-    resp.headers["Cache-Control"] = "public, max-age=60"
-    return resp
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not publish.verify(
+        body.get("method"), body.get("name"), body.get("digest"), body.get("ticket")
+    ):
+        return jsonify({"error": "票券無效"}), 403
+    return "", 204
 
 
-def _public_image(key: tuple, load):
-    """公開的圖片（封面、角色圖）。網址帶版本號（換圖就換網址），所以可以快取一年。
-    load(cur) 去資料庫拿；快取命中就不連資料庫。"""
-    limited, _ip, _chain = _rate_limited("cover")
-    if limited:
-        return limited
-    data = intro_public.cached_image(key)
-    if data is intro_public.MISS:
-        busy = _db_budget_exhausted()
-        if busy:
-            return busy
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                data = load(cur)
-        intro_public.store_image(key, data)
-    if data is None:
-        return jsonify({"error": "找不到這張圖"}), 404
-    resp = app.response_class(data, mimetype="image/webp")
-    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-    return resp
-
-
-@app.get("/api/public/mmg/<int:mmg_id>/cover/<int:version>.webp")
-def public_intro_cover(mmg_id: int, version: int):
-    return _public_image(
-        ("cover", mmg_id, version),
-        lambda cur: intro_db.get_cover(cur, mmg_id, version, public=True),
-    )
-
-
-@app.get("/api/public/mmg/<int:mmg_id>/characters/<int:character_id>/<int:version>.webp")
-def public_intro_character_image(mmg_id: int, character_id: int, version: int):
-    return _public_image(
-        ("character", mmg_id, character_id, version),
-        lambda cur: intro_db.get_character_image(cur, mmg_id, character_id, version, public=True),
-    )
+@app.post("/api/public/mmg/<int:mmg_id>/view")
+def public_intro_view(mmg_id: int):
+    """簡介頁被看了一次，記一筆（見 intro_public.py）。"""
+    ip, chain = ip_limit.client_ip(request)
+    retry = intro_public.check_rate(ip)
+    if retry is not None:
+        resp = jsonify({"error": "請求過於頻繁，請稍候再試"})
+        resp.headers["Retry-After"] = str(retry)
+        return resp, 429
+    intro_public.record_view(mmg_id, ip, chain, request.headers.get("User-Agent", ""))
+    return "", 204
 
 
 @app.get("/api/admin/mmg/<int:mmg_id>/intro")
@@ -2407,8 +2333,7 @@ def admin_update_intro(mmg_id: int):
             item = intro_db.get_for_admin(cur, mmg_id)
             _audit(cur, "mmg.intro", mmg_id)
             conn.commit()
-    intro_public.invalidate()
-    return jsonify(item)
+    return jsonify({**item, "published": publish.after_change()})
 
 
 @app.put("/api/admin/mmg/<int:mmg_id>/cover")
@@ -2432,8 +2357,7 @@ def admin_upload_cover(mmg_id: int):
             item = intro_db.get_for_admin(cur, mmg_id)
             _audit(cur, "mmg.image", mmg_id)
             conn.commit()
-    intro_public.invalidate()
-    return jsonify(item)
+    return jsonify({**item, "published": publish.after_change()})
 
 
 @app.delete("/api/admin/mmg/<int:mmg_id>/cover")
@@ -2446,8 +2370,7 @@ def admin_delete_cover(mmg_id: int):
             item = intro_db.get_for_admin(cur, mmg_id)
             _audit(cur, "mmg.image", mmg_id)
             conn.commit()
-    intro_public.invalidate()
-    return jsonify(item)
+    return jsonify({**item, "published": publish.after_change()})
 
 
 @app.post("/api/admin/mmg/<int:mmg_id>/characters")
@@ -2472,7 +2395,7 @@ def admin_create_character(mmg_id: int):
             item = intro_db.get_for_admin(cur, mmg_id)
             _audit(cur, "mmg.intro", mmg_id)
             conn.commit()
-    intro_public.invalidate()
+    publish.after_change()
     return jsonify({"id": cid, "intro": item})
 
 
@@ -2506,8 +2429,7 @@ def _set_character_image(mmg_id: int, character_id: int, webp: bytes | None):
             item = intro_db.get_for_admin(cur, mmg_id)
             _audit(cur, "mmg.image", mmg_id)
             conn.commit()
-    intro_public.invalidate()
-    return jsonify(item)
+    return jsonify({**item, "published": publish.after_change()})
 
 
 @app.get("/api/admin/mmg/<int:mmg_id>/characters/<int:character_id>/<int:version>.webp")
@@ -2516,7 +2438,7 @@ def admin_intro_character_image(mmg_id: int, character_id: int, version: int):
     """編輯頁預覽用（同 admin_intro_cover）。"""
     with pool.connection() as conn:
         with conn.cursor() as cur:
-            data = intro_db.get_character_image(cur, mmg_id, character_id, version, public=False)
+            data = intro_db.get_character_image(cur, mmg_id, character_id, version)
     if data is None:
         return jsonify({"error": "找不到這張圖"}), 404
     resp = app.response_class(data, mimetype="image/webp")
@@ -2530,7 +2452,7 @@ def admin_intro_cover(mmg_id: int, version: int):
     """編輯頁預覽用：下架的也給。前端用帶登入憑證的 fetch 拿，不是 <img src>。"""
     with pool.connection() as conn:
         with conn.cursor() as cur:
-            data = intro_db.get_cover(cur, mmg_id, version, public=False)
+            data = intro_db.get_cover(cur, mmg_id, version)
     if data is None:
         return jsonify({"error": "找不到這張圖"}), 404
     resp = app.response_class(data, mimetype="image/webp")

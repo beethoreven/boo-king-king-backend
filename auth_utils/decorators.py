@@ -22,6 +22,7 @@ from auth_utils import sessions as sessions_mod
 from auth_utils.sessions import resolve_cached, resolve_session
 from db.connection import pool
 
+import intro_public
 import notifications
 import notify_events
 
@@ -77,8 +78,10 @@ def _authenticate() -> tuple[dict | None, tuple | None]:
                 # 不用等 session token 自然過期。
                 user = whitelist.get_user(cur, email)
                 conn.commit()  # resolve_session 可能更新了 last_seen_at
-            # 連線都開了，順手把累積的「被擋請求次數」補寫進去（見 burst.py）。
+            # 連線都開了，順手把累積在記憶體的東西寫進去：被擋請求的次數（burst.py）、
+            # 簡介頁的瀏覽紀錄（intro_public.py）。它們自己不會為了這件事叫醒資料庫。
             burst.flush(conn)
+            intro_public.save_views(conn)
 
     # ★ 兩種 403 要分得開。
     #

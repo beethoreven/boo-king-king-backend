@@ -226,6 +226,7 @@ def ensure_schema(cur) -> None:
     _ensure_abuse_rule(cur)
     # 簡介頁的瀏覽紀錄參照 mmg(id)，必須排在 _ensure_mmg 之後。
     _ensure_intro_view(cur)
+    _ensure_published_object(cur)
     # 操作紀錄參照 users(id)，必須排在 _ensure_users 之後。
     _ensure_audit_log(cur)
 
@@ -950,9 +951,8 @@ def _ensure_intro_view(cur) -> None:
     簡介頁不用登入就看得到，這份紀錄是出事時追查用的（誰在大量打、從哪裡來），
     不是統計報表。寫入方式與保留期限見 db/intro.py：
 
-    ★ 不是每看一次就寫一筆。每次寫入都會把這家店的 Neon 叫醒，公開頁面
-      讓任何人都能叫醒它的話，月額度會被燒光。先記在記憶體，累積一批或
-      每天的排程跑時才一次寫進來。
+    ★ 不是每看一次就寫一筆，也不會為了寫它而叫醒這家店的 Neon：先記在記憶體，等
+      資料庫本來就醒著的時候（有人登入操作、每天的排程）才一次寫進來。
     ★ 保留 90 天，每天的排程清掉更舊的（隱私權政策寫的就是這個天數）。
     ★ forwarded_for 存的是原始的 X-Forwarded-For 整串：哪一段才是使用者真正的
       IP 取決於 Render 的代理怎麼加這個標頭，判斷錯了的話，事後還能從原始值
@@ -972,6 +972,19 @@ def _ensure_intro_view(cur) -> None:
     )
     _create_index(cur,
         "CREATE INDEX IF NOT EXISTS intro_view_viewed_at ON intro_view (viewed_at)"
+    )
+
+
+def _ensure_published_object(cur) -> None:
+    """簡介頁的哪些檔案已經放到前端站了、各是哪一版（用法見 publish.py 與 db/published.py）。"""
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS published_object (
+            -- 前端站上的路徑，沒有開頭的 /，例如 intro/3.json、img/3/cover-2.webp
+            name TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL
+        )
+        """
     )
 
 

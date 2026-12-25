@@ -512,7 +512,7 @@ def _until_text(until) -> tuple[str, str]:
 
 @safe
 def on_abuse(cur, user_id: int, kind: str, outcome: dict):
-    """寄給管理員。outcome 是 guard.record() 的回傳。
+    """寄給管理員。outcome 是 guard.record() 回傳的加點結果。
 
     ★ **跨過停權門檻的那一次只發 ⑤，不發 ④。**同一個事件
       同時寄「他被記點了」跟「他被停權了」兩封，第一封講的事第二封全都

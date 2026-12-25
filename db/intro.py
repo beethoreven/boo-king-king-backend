@@ -17,13 +17,17 @@
   跟玩家的劇本清單不同：清單只列上架中、還沒過預約截止的；簡介頁不看
   上架時間，也不看預約截止（end_booking 只代表「不再接預約」，見 db/listing.py）。
 
-## 防攻擊放在哪
+## 訪客看到的不是從這裡讀的
 
-這裡只管資料。快取、限流、瀏覽紀錄的暫存都在 intro_public.py——公開頁面
-最大的風險是被人拿來叫醒資料庫，那些機制的目的是讓大部分流量不碰到這裡。
+公開的內容在店家存檔時推一份到前端站，瀏覽由那邊直接回（見 publish.py）。這裡只管資料：
+讀寫驗證，以及列出「現在該公開哪些檔案」（public_objects）。
 """
 
 from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
 
 from db import functions
 
@@ -52,7 +56,21 @@ class IntroError(ValueError):
     """店家送來的內容不合規定。訊息直接給店家看。"""
 
 
-def _payload(cur, row) -> dict:
+def _cover_path(mmg_id: int, version: int, *, public: bool) -> str:
+    """封面的網址路徑。公開的在前端站上（檔名帶版本號，換圖就是新網址，可以放心快取）；
+    管理員預覽用的在這個後端，要帶登入憑證，下架的也看得到。"""
+    if public:
+        return f"/img/{mmg_id}/cover-{version}.webp"
+    return f"/api/admin/mmg/{mmg_id}/cover/{version}.webp"
+
+
+def _character_path(mmg_id: int, character_id: int, version: int, *, public: bool) -> str:
+    if public:
+        return f"/img/{mmg_id}/character-{character_id}-{version}.webp"
+    return f"/api/admin/mmg/{mmg_id}/characters/{character_id}/{version}.webp"
+
+
+def _payload(cur, row, *, public: bool) -> dict:
     (mid, name, period, players, price, price_holiday, cost, cost_holiday,
      extra_note, synopsis, owner_note, tags, cover_version, has_cover) = row
     deposit = functions.deposit_required(cur)
@@ -68,18 +86,16 @@ def _payload(cur, row) -> dict:
         "booking_cost_holiday": cost_holiday if deposit else None,
         "extra_note": extra_note,
         "synopsis": synopsis,
-        "characters": _characters(cur, mid),
+        "characters": _characters(cur, mid, public=public),
         "owner_note": owner_note,
         "tags": list(tags or []),
-        # 圖片的網址只給相對路徑，前端自己接上後端主機與店家前綴。
-        # 版本號在網址裡，換圖時網址就不同（見 schema 的 cover_version 說明）。
-        "cover_path": f"/api/public/mmg/{mid}/cover/{cover_version}.webp" if has_cover else None,
+        "cover_path": _cover_path(mid, cover_version, public=public) if has_cover else None,
     }
     return out
 
 
-def _characters(cur, mmg_id: int) -> list[dict]:
-    """這一齣的角色，照順序。圖片只給網址（同封面，前端自己接上後端主機）。"""
+def _characters(cur, mmg_id: int, *, public: bool) -> list[dict]:
+    """這一齣的角色，照順序。圖片只給網址（同封面）。"""
     cur.execute(
         "SELECT id, name, description, image IS NOT NULL, image_version FROM mmg_character "
         "WHERE mmg_id = %s ORDER BY position, id",
@@ -90,20 +106,56 @@ def _characters(cur, mmg_id: int) -> list[dict]:
             "id": cid,
             "name": name,
             "description": description,
-            "image_path": f"/api/public/mmg/{mmg_id}/characters/{cid}/{version}.webp" if has_image else None,
+            "image_path": _character_path(mmg_id, cid, version, public=public) if has_image else None,
         }
         for cid, name, description, has_image, version in cur.fetchall()
     ]
 
 
-def get_public(cur, mmg_id: int) -> dict | None:
-    """公開中（沒下架）的劇本的簡介。下架或不存在回 None（呼叫端回 404）。"""
+@dataclass(frozen=True)
+class PublicObject:
+    """前端站上該有的一個檔案。body 是 None 的是圖片，要用的時候才讀（image_bytes）。"""
+
+    fingerprint: str                # 內容變了它就變
+    body: bytes | None = None
+    mmg_id: int = 0
+    character_id: int | None = None
+    version: int = 0
+
+
+def public_objects(cur) -> dict[str, PublicObject]:
+    """這家店現在該公開的全部檔案：{前端站上的路徑（沒有開頭的 /）: 內容}。
+
+    每一齣沒下架的劇本一份內容（intro/<編號>.json），加上它的封面與角色圖。
+    """
+    cur.execute(f"SELECT {_FIELDS} FROM mmg WHERE {PUBLIC_SQL} ORDER BY id")
+    out: dict[str, PublicObject] = {}
+    for row in cur.fetchall():
+        payload = _payload(cur, row, public=True)
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        out[f"intro/{payload['id']}.json"] = PublicObject(
+            fingerprint=hashlib.sha256(body).hexdigest(), body=body)
+    # 圖片的版本號寫在名字裡，名字在就代表內容是對的。
     cur.execute(
-        f"SELECT {_FIELDS} FROM mmg WHERE id = %(id)s AND {PUBLIC_SQL}",
-        {"id": mmg_id},
+        "SELECT id, NULL, cover_version FROM mmg "
+        f"WHERE cover_image IS NOT NULL AND {PUBLIC_SQL} "
+        "UNION ALL "
+        "SELECT c.mmg_id, c.id, c.image_version FROM mmg_character c "
+        "JOIN mmg ON mmg.id = c.mmg_id "
+        f"WHERE c.image IS NOT NULL AND {PUBLIC_SQL}"
     )
-    row = cur.fetchone()
-    return _payload(cur, row) if row else None
+    for mmg_id, cid, version in cur.fetchall():
+        path = (_cover_path(mmg_id, version, public=True) if cid is None
+                else _character_path(mmg_id, cid, version, public=True))
+        out[path[1:]] = PublicObject("-", mmg_id=mmg_id, character_id=cid, version=version)
+    return out
+
+
+def image_bytes(cur, obj: PublicObject) -> bytes | None:
+    """public_objects 列出來的那張圖。讀的這一刻已經被換掉了就回 None。"""
+    if obj.character_id is None:
+        return get_cover(cur, obj.mmg_id, obj.version)
+    return get_character_image(cur, obj.mmg_id, obj.character_id, obj.version)
 
 
 def get_for_admin(cur, mmg_id: int) -> dict | None:
@@ -115,7 +167,7 @@ def get_for_admin(cur, mmg_id: int) -> dict | None:
     row = cur.fetchone()
     if row is None:
         return None
-    out = _payload(cur, row[:-1])
+    out = _payload(cur, row[:-1], public=False)
     out["public"] = bool(row[-1])
     return out
 
@@ -268,13 +320,9 @@ def set_cover(cur, mmg_id: int, webp: bytes | None) -> int | None:
     return row[0] if row else None
 
 
-def get_cover(cur, mmg_id: int, version: int, *, public: bool) -> bytes | None:
-    """取封面圖。版本對不上（舊網址）回 None。public=True 時只給公開中（沒下架）的劇本。"""
-    sql = "SELECT cover_image FROM mmg WHERE id = %(id)s AND cover_version = %(v)s"
-    params = {"id": mmg_id, "v": version}
-    if public:
-        sql += f" AND {PUBLIC_SQL}"
-    cur.execute(sql, params)
+def get_cover(cur, mmg_id: int, version: int) -> bytes | None:
+    """取封面圖。版本對不上（舊網址）回 None。上不上架都給，由呼叫端決定誰看得到。"""
+    cur.execute("SELECT cover_image FROM mmg WHERE id = %s AND cover_version = %s", (mmg_id, version))
     row = cur.fetchone()
     return bytes(row[0]) if row and row[0] is not None else None
 
@@ -290,36 +338,14 @@ def set_character_image(cur, mmg_id: int, character_id: int, webp: bytes | None)
     return cur.rowcount == 1
 
 
-def get_character_image(cur, mmg_id: int, character_id: int, version: int, *, public: bool) -> bytes | None:
-    """取角色圖。版本對不上回 None。public=True 時只給公開中（沒下架）的劇本（同 get_cover）。"""
-    sql = (
-        "SELECT c.image FROM mmg_character c JOIN mmg ON mmg.id = c.mmg_id "
-        "WHERE c.id = %(cid)s AND c.mmg_id = %(id)s AND c.image_version = %(v)s"
+def get_character_image(cur, mmg_id: int, character_id: int, version: int) -> bytes | None:
+    """取角色圖。版本對不上、或不是這一齣的回 None（其餘同 get_cover）。"""
+    cur.execute(
+        "SELECT image FROM mmg_character WHERE id = %s AND mmg_id = %s AND image_version = %s",
+        (character_id, mmg_id, version),
     )
-    params = {"cid": character_id, "id": mmg_id, "v": version}
-    if public:
-        sql += f" AND {PUBLIC_SQL}"
-    cur.execute(sql, params)
     row = cur.fetchone()
     return bytes(row[0]) if row and row[0] is not None else None
-
-
-def public_images(cur, mmg_id: int) -> list[tuple[tuple, bytes]]:
-    """這一齣所有的圖（封面＋角色），給公開頁的快取預先放好（見 intro_public 第 2 點）。
-
-    呼叫端已經確定這一齣在架上（get_public 有回東西）才呼叫。key 跟圖片路由用的一樣。
-    """
-    out: list[tuple[tuple, bytes]] = []
-    cur.execute("SELECT cover_image, cover_version FROM mmg WHERE id = %s", (mmg_id,))
-    row = cur.fetchone()
-    if row and row[0] is not None:
-        out.append((("cover", mmg_id, row[1]), bytes(row[0])))
-    cur.execute(
-        "SELECT id, image, image_version FROM mmg_character WHERE mmg_id = %s AND image IS NOT NULL",
-        (mmg_id,),
-    )
-    out.extend((("character", mmg_id, cid, version), bytes(image)) for cid, image, version in cur.fetchall())
-    return out
 
 
 def insert_views(cur, rows: list[tuple]) -> int:

@@ -28,11 +28,12 @@ from __future__ import annotations
 import logging
 
 from admin_utils import audit
-from auth_utils import guard, sessions
+from auth_utils import burst, guard, sessions
 from db import bookings as bookings_db
 from db import intro as intro_db
 from db import listing
 import intro_public
+import publish
 from redact import redact_secrets
 
 log = logging.getLogger(__name__)
@@ -113,6 +114,21 @@ def run_batch(pool, *, lookback_days) -> dict:
         intro_public.give_back(rows)
         result["intro_views_saved"] = None
         errors.append(_failed("intro_views", exc))
+
+    # 還沒補寫的「被擋請求次數」（見 auth_utils/burst.py）。
+    try:
+        with pool.connection() as conn:
+            burst.flush(conn, force=True)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(_failed("burst", exc))
+
+    # 公開的簡介內容跟前端站比對一次，補上差別（見 publish.py）。上下架到點、直接用 SQL
+    # 改了功能表或價錢，都靠這一次跟上。
+    try:
+        result["published"] = publish.sync(check_site=True)
+    except Exception as exc:  # noqa: BLE001
+        result["published"] = None
+        errors.append(_failed("published", exc))
 
     if errors:
         result["errors"] = errors

@@ -1,6 +1,6 @@
 """依來源 IP 的限流：找出真正的來源 IP、一分鐘最多幾次、屢犯的封鎖一陣子。
 
-用在「還不知道是誰」就要擋的地方：公開簡介頁（intro_public.py）、登入與註冊
+用在「還不知道是誰」就要擋的地方：簡介頁的瀏覽紀錄（intro_public.py）、登入與註冊
 （auth_utils/ip_guard.py）。已經知道是誰的請求另外有每個帳號的限流（auth_utils/guard.py）。
 
 ★ 狀態（Limiter）由呼叫端用 tenancy.PerTenant 保存：每家店一份，也是每個

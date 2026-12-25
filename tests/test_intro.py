@@ -1,8 +1,12 @@
-"""劇本簡介頁：公開的內容、封面圖、限流、快取、瀏覽紀錄，以及兩家店分不分得開。"""
+"""劇本簡介頁：公開的內容、封面圖、瀏覽紀錄與它的限流，以及兩家店分不分得開。
+
+怎麼推到前端站在 test_publish.py。
+"""
 
 from __future__ import annotations
 
 import io
+import json
 
 import psycopg
 import pytest
@@ -44,12 +48,25 @@ def _fresh(tokens, pg_cluster):
         _sql(pg_cluster[db], "UPDATE functions SET value = 'on' WHERE key = 'deposit'")
         _sql(pg_cluster[db], "DELETE FROM intro_view")
         _sql(pg_cluster[db], "DELETE FROM mmg_character")
-    for state in (intro_public._limiters, intro_public._caches, intro_public._views,
-                  intro_public._budgets):
+    for state in (intro_public._limiters, intro_public._views):
         state.reset()
     for store in ("shop-a", "shop-b"):
         with tenancy.use(store):
             functions.invalidate()
+
+
+def _public(pg_cluster, store="shop-a") -> dict:
+    """這家店現在該公開的檔案：{名字: 內容}。內容檔是解開的 JSON，圖片是 bytes。"""
+    import tenancy
+    from db import intro
+
+    with tenancy.use(store), psycopg.connect(pg_cluster[store.replace("-", "_")]) as conn, conn.cursor() as cur:
+        return {name: json.loads(o.body) if o.body else intro.image_bytes(cur, o)
+                for name, o in intro.public_objects(cur).items()}
+
+
+def _view(client, headers=None, store="shop-a", mmg_id=1):
+    return client.post(f"/v/{store}/api/public/mmg/{mmg_id}/view", headers=headers or IP)
 
 
 def _put_intro(client, token, store="shop-a", **body):
@@ -66,7 +83,7 @@ def test_public_intro_shows_what_the_store_wrote_and_what_the_script_has(client,
     r = _put_intro(client, tokens["a_admin"], synopsis=" 一場\r\n夢 ", characters=[{"name": " 偵探\n 小林 ", "description": "冷靜\r\n的旁觀者"}, {"name": "管家"}],
                    owner_note=" 歡迎\r\n光臨 ", tags=["懸疑", " 懸疑 ", "", "情感"])
     assert r.status_code == 200, r.get_json()
-    body = client.get("/v/shop-a/api/public/mmg/1", headers=IP).get_json()
+    body = _public(pg_cluster)["intro/1.json"]
     assert body["synopsis"] == "一場\n夢"
     assert [(c["name"], c["description"], c["image_path"]) for c in body["characters"]] == [
         ("偵探 小林", "冷靜\n的旁觀者", None), ("管家", None, None)], "名稱是一行字，介紹保留換行"
@@ -77,10 +94,10 @@ def test_public_intro_shows_what_the_store_wrote_and_what_the_script_has(client,
     assert body["cover_path"] is None
 
 
-def test_missing_fields_are_absent_and_deposit_hidden_when_the_store_takes_none(client, pg_cluster):
+def test_missing_fields_are_absent_and_deposit_hidden_when_the_store_takes_none(pg_cluster):
     _sql(pg_cluster["shop_b"], "UPDATE mmg SET booking_cost = 300 WHERE id = 1")
     _sql(pg_cluster["shop_b"], "UPDATE functions SET value = 'off' WHERE key = 'deposit'")
-    body = client.get("/v/shop-b/api/public/mmg/1", headers=IP).get_json()
+    body = _public(pg_cluster, "shop-b")["intro/1.json"]
     for key in ("period", "players", "price", "extra_note", "synopsis", "owner_note"):
         assert body[key] is None, key
     assert body["booking_cost"] is None, "不收訂金的店，簡介頁不該出現訂金"
@@ -113,7 +130,7 @@ def test_only_admins_can_edit(client, tokens):
 
 def test_delisted_scripts_are_not_public_but_admins_still_see_them(client, tokens, pg_cluster):
     _sql(pg_cluster["shop_a"], "UPDATE mmg SET status = 'inactive' WHERE id = 1")
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 404
+    assert _public(pg_cluster) == {}
     r = client.get("/v/shop-a/api/admin/mmg/1/intro", headers=_auth(tokens["a_admin"]))
     assert r.status_code == 200 and r.get_json()["public"] is False
 
@@ -123,19 +140,14 @@ def test_scripts_not_yet_on_sale_are_public_for_advertising(client, tokens, pg_c
     h = _auth(tokens["a_admin"])
     _put_intro(client, tokens["a_admin"], characters=[{"name": "偵探"}])
     cid = _characters(client, tokens["a_admin"])[0]["id"]
-    cover = client.put("/v/shop-a/api/admin/mmg/1/cover", headers=h, data=_png()).get_json()["cover_path"]
-    char = client.put(f"/v/shop-a/api/admin/mmg/1/characters/{cid}/image", headers=h,
-                      data=_png()).get_json()["characters"][0]["image_path"]
+    client.put("/v/shop-a/api/admin/mmg/1/cover", headers=h, data=_png())
+    client.put(f"/v/shop-a/api/admin/mmg/1/characters/{cid}/image", headers=h, data=_png())
     _sql(pg_cluster["shop_a"], "UPDATE mmg SET status = 'preparing', "
          "start_booking = NOW() + interval '30 days' WHERE id = 1")
-    import intro_public, tenancy
-    with tenancy.use("shop-a"):
-        intro_public.invalidate()
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 200
-    with tenancy.use("shop-a"):
-        intro_public.invalidate()      # 圖片也要直接查資料庫那一條路打得開，不只是預先撈好的快取
-    assert client.get(f"/v/shop-a{cover}", headers=IP).status_code == 200
-    assert client.get(f"/v/shop-a{char}", headers=IP).status_code == 200
+    public = _public(pg_cluster)
+    page = public["intro/1.json"]
+    images = [page["cover_path"], page["characters"][0]["image_path"]]
+    assert sorted(public) == sorted(["intro/1.json", *(p[1:] for p in images)]), "內容裡寫的圖都要在"
     r = client.get("/v/shop-a/api/admin/mmg/1/intro", headers=h)
     assert r.get_json()["public"] is True
 
@@ -143,24 +155,27 @@ def test_scripts_not_yet_on_sale_are_public_for_advertising(client, tokens, pg_c
 # ── 封面圖 ─────────────────────────────────────────────────────
 
 
-def test_cover_upload_is_reencoded_and_served_with_a_versioned_url(client, tokens):
+def test_cover_upload_is_reencoded_and_served_with_a_versioned_url(client, tokens, pg_cluster):
     h = _auth(tokens["a_admin"])
     first = client.put("/v/shop-a/api/admin/mmg/1/cover", headers=h, data=_png((3000, 2000)))
     assert first.status_code == 200, first.get_json()
     path1 = first.get_json()["cover_path"]
-    img = client.get(f"/v/shop-a{path1}", headers=IP)
+    img = client.get(f"/v/shop-a{path1}", headers=h)
     assert img.status_code == 200 and img.mimetype == "image/webp"
-    assert "immutable" in img.headers["Cache-Control"]
     assert Image.open(io.BytesIO(img.data)).size == (1200, 800), "等比例縮到最寬 1200"
+    public1 = _public(pg_cluster)["intro/1.json"]["cover_path"]
+    assert _public(pg_cluster)[public1[1:]] == img.data, "公開的跟管理員預覽的是同一張"
 
     second = client.put("/v/shop-a/api/admin/mmg/1/cover", headers=h, data=_png(color=(1, 2, 3)))
     path2 = second.get_json()["cover_path"]
-    assert path2 != path1, "換圖就要換網址，訪客才不會看到快取住的舊圖"
-    assert client.get(f"/v/shop-a{path1}", headers=IP).status_code == 404
+    public2 = _public(pg_cluster)["intro/1.json"]["cover_path"]
+    assert path2 != path1 and public2 != public1, "換圖就要換網址，訪客才不會看到快取住的舊圖"
+    assert client.get(f"/v/shop-a{path1}", headers=h).status_code == 404
 
     gone = client.delete("/v/shop-a/api/admin/mmg/1/cover", headers=h).get_json()
     assert gone["cover_path"] is None
-    assert client.get(f"/v/shop-a{path2}", headers=IP).status_code == 404
+    assert client.get(f"/v/shop-a{path2}", headers=h).status_code == 404
+    assert list(_public(pg_cluster)) == ["intro/1.json"]
 
 
 def test_a_real_photo_bigger_than_the_normal_request_limit_uploads(client, tokens):
@@ -191,68 +206,68 @@ def test_admin_preview_cover_works_while_not_public(client, tokens, pg_cluster):
     h = _auth(tokens["a_admin"])
     path = client.put("/v/shop-a/api/admin/mmg/1/cover", headers=h, data=_png()).get_json()["cover_path"]
     _sql(pg_cluster["shop_a"], "UPDATE mmg SET status = 'inactive' WHERE id = 1")
-    import intro_public, tenancy
-    with tenancy.use("shop-a"):
-        intro_public.invalidate()
-    assert client.get(f"/v/shop-a{path}", headers=IP).status_code == 404
-    admin_path = path.replace("/api/public/", "/api/admin/")
-    assert client.get(f"/v/shop-a{admin_path}", headers=h).status_code == 200
+    assert client.get(f"/v/shop-a{path}", headers=h).status_code == 200
+    assert client.get(f"/v/shop-a{path}", headers=_auth(tokens["a_player"])).status_code == 403
 
 
-# ── 限流與快取 ─────────────────────────────────────────────────
+@pytest.mark.parametrize("path", ["mmg/1", "mmg/1/cover/1.webp", "mmg/1/characters/1/1.webp"])
+def test_public_content_is_not_served_from_here(client, path):
+    """訪客看到的內容與圖片都在前端站上，這個後端沒有不用登入就拿得到內容的路。"""
+    assert client.get(f"/v/shop-a/api/public/{path}", headers=IP).status_code == 404
+
+
+# ── 記一次瀏覽的限流 ───────────────────────────────────────────
 
 
 def test_rate_limit_is_per_ip_and_per_store(client):
     import intro_public
 
-    for _ in range(intro_public.INTRO_PER_MINUTE):
-        assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 200
-    r = client.get("/v/shop-a/api/public/mmg/1", headers=IP)
+    for _ in range(intro_public.VIEWS_PER_MINUTE):
+        assert _view(client).status_code == 204
+    r = _view(client)
     assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1
-    assert client.get("/v/shop-a/api/public/mmg/1",
-                      headers={"X-Forwarded-For": "198.51.100.7"}).status_code == 200, "別的 IP 不受影響"
-    assert client.get("/v/shop-b/api/public/mmg/1", headers=IP).status_code == 200, "別家店不受影響"
+    assert _view(client, {"X-Forwarded-For": "198.51.100.7"}).status_code == 204, "別的 IP 不受影響"
+    assert _view(client, store="shop-b").status_code == 204, "別家店不受影響"
 
 
 def test_repeat_offenders_get_blocked_for_a_while(client):
     import intro_public
     import ip_limit
 
-    for _ in range(intro_public.INTRO_PER_MINUTE):
-        client.get("/v/shop-a/api/public/mmg/1", headers=IP)
-    retries = [int(client.get("/v/shop-a/api/public/mmg/1", headers=IP).headers["Retry-After"])
-               for _ in range(ip_limit.STRIKES_TO_BLOCK)]
+    for _ in range(intro_public.VIEWS_PER_MINUTE):
+        _view(client)
+    retries = [int(_view(client).headers["Retry-After"]) for _ in range(ip_limit.STRIKES_TO_BLOCK)]
     assert retries[-1] >= 590, f"第 {ip_limit.STRIKES_TO_BLOCK} 次被擋要封鎖 10 分鐘：{retries}"
 
 
-def test_cached_views_and_unknown_ids_never_touch_the_database(client, monkeypatch):
+def test_being_viewed_never_touches_the_database(client, monkeypatch):
+    """看的人再多、來源再分散，都不會叫醒資料庫；記憶體的用量也有上限。"""
+    import intro_public
+    import tenancy
     from db.connection import pool
 
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 200
-    assert client.get("/v/shop-a/api/public/mmg/999", headers=IP).status_code == 404
-
     def boom(*_a, **_k):
-        raise AssertionError("快取命中不該連資料庫")
+        raise AssertionError("瀏覽不該連資料庫")
 
     monkeypatch.setattr(pool, "connection", boom)
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 200
-    assert client.get("/v/shop-a/api/public/mmg/999", headers=IP).status_code == 404
+    monkeypatch.setattr(intro_public, "_MAX_BUFFERED_VIEWS", 300)
+    for n in range(400):
+        assert _view(client, {"X-Forwarded-For": f"36.227.{n // 250}.{n % 250}"}, mmg_id=n + 1).status_code == 204
+    assert _view(client, mmg_id=2**40).status_code == 204
+    with tenancy.use("shop-a"):
+        assert intro_public.stats()["buffered_views"] == 300 and intro_public.stats()["dropped_views"] == 100
 
 
-def test_same_script_number_in_two_stores_stays_separate(client, tokens):
+def test_same_script_number_in_two_stores_stays_separate(client, tokens, pg_cluster):
     _put_intro(client, tokens["a_admin"], synopsis="A店的簡介")
     _put_intro(client, tokens["b_owner"], store="shop-b", synopsis="B店的簡介")
-    a = client.get("/v/shop-a/api/public/mmg/1", headers=IP).get_json()
-    b = client.get("/v/shop-b/api/public/mmg/1", headers=IP).get_json()
-    assert (a["name"], a["synopsis"]) == ("A店的劇本", "A店的簡介")
-    assert (b["name"], b["synopsis"]) == ("B店的劇本", "B店的簡介")
-    # 版本號兩家店都從同一個數字開始——圖片快取的 key 撞在一起也要分得開。
-    pa = client.put("/v/shop-a/api/admin/mmg/1/cover", headers=_auth(tokens["a_admin"]),
-                    data=_png(color=(255, 0, 0))).get_json()["cover_path"]
-    pb = client.put("/v/shop-b/api/admin/mmg/1/cover", headers=_auth(tokens["b_owner"]),
-                    data=_png(color=(0, 0, 255))).get_json()["cover_path"]
-    ra = Image.open(io.BytesIO(client.get(f"/v/shop-a{pa}", headers=IP).data)).convert("RGB").getpixel((5, 5))
-    rb = Image.open(io.BytesIO(client.get(f"/v/shop-b{pb}", headers=IP).data)).convert("RGB").getpixel((5, 5))
+    client.put("/v/shop-a/api/admin/mmg/1/cover", headers=_auth(tokens["a_admin"]), data=_png(color=(255, 0, 0)))
+    client.put("/v/shop-b/api/admin/mmg/1/cover", headers=_auth(tokens["b_owner"]), data=_png(color=(0, 0, 255)))
+    a, b = _public(pg_cluster, "shop-a"), _public(pg_cluster, "shop-b")
+    assert (a["intro/1.json"]["name"], a["intro/1.json"]["synopsis"]) == ("A店的劇本", "A店的簡介")
+    assert (b["intro/1.json"]["name"], b["intro/1.json"]["synopsis"]) == ("B店的劇本", "B店的簡介")
+    ra, rb = (Image.open(io.BytesIO(x[x["intro/1.json"]["cover_path"][1:]])).convert("RGB").getpixel((5, 5))
+              for x in (a, b))
     assert ra[0] > 200 and rb[2] > 200, (ra, rb)
 
 
@@ -264,18 +279,27 @@ def _views(url: str) -> list[tuple]:
         return conn.execute("SELECT mmg_id, ip, forwarded_for, user_agent FROM intro_view").fetchall()
 
 
-def test_views_are_buffered_then_written_in_one_batch_per_store(client, pg_cluster, monkeypatch):
+def test_views_wait_until_someone_else_opens_the_database(client, tokens, pg_cluster, monkeypatch):
     import intro_public
+    import tenancy
+    from auth_utils import whitelist
 
-    monkeypatch.setattr(intro_public, "FLUSH_AT", 3)
-    # B 店先留一筆在暫存裡（還不到寫入的量）。暫存區要是全行程共用，下面 A 店
-    # 觸發寫入時，這一筆會被一起寫進 A 店的資料庫。
-    client.get("/v/shop-b/api/public/mmg/1", headers={"X-Forwarded-For": "198.51.100.99"})
+    # B 店先留一筆在暫存裡。暫存區要是全行程共用，下面 A 店寫入時，這一筆會被一起
+    # 寫進 A 店的資料庫。
+    _view(client, {"X-Forwarded-For": "198.51.100.99"}, store="shop-b")
     h = {"X-Forwarded-For": "36.227.139.115, 10.0.0.1", "User-Agent": "測試瀏覽器"}
-    client.get("/v/shop-a/api/public/mmg/1", headers=h)
-    client.get("/v/shop-a/api/public/mmg/1", headers=h)
-    assert _views(pg_cluster["shop_a"]) == [], "還沒累積夠，不該寫資料庫"
-    client.get("/v/shop-a/api/public/mmg/1", headers=h)
+    for _ in range(3):
+        _view(client, h)
+
+    def someone_signs_in():
+        with tenancy.use("shop-a"):
+            whitelist.invalidate()
+        assert client.get("/v/shop-a/api/me", headers=_auth(tokens["a_admin"])).status_code == 200
+
+    someone_signs_in()
+    assert _views(pg_cluster["shop_a"]) == [], "十分鐘最多寫一次，不是每個請求都寫"
+    monkeypatch.setattr(intro_public, "SAVE_EVERY_SECONDS", 0.0)
+    someone_signs_in()
     rows = _views(pg_cluster["shop_a"])
     assert len(rows) == 3 and {r[1] for r in rows} == {"36.227.139.115"}, rows
     assert rows[0] == (1, "36.227.139.115", "36.227.139.115, 10.0.0.1", "測試瀏覽器")
@@ -283,7 +307,7 @@ def test_views_are_buffered_then_written_in_one_batch_per_store(client, pg_clust
 
 
 def test_daily_job_writes_the_rest_and_purges_old_rows(client, pg_cluster):
-    client.get("/v/shop-b/api/public/mmg/1", headers=IP)
+    _view(client, store="shop-b")
     _sql(pg_cluster["shop_b"], "INSERT INTO intro_view (mmg_id, ip, viewed_at) "
          "VALUES (1, '192.0.2.1', NOW() - interval '91 days')")
     r = client.post("/v/shop-b/api/jobs/daily", headers={"X-Job-Token": STORES["shop-b"]["job_token"]})
@@ -304,7 +328,7 @@ def test_uploaded_photo_loses_its_gps_location(client, tokens):
     Image.new("RGB", (400, 300), (9, 9, 9)).save(buf, "JPEG", exif=exif.tobytes())
     path = client.put("/v/shop-a/api/admin/mmg/1/cover", headers=_auth(tokens["a_admin"]),
                       data=buf.getvalue()).get_json()["cover_path"]
-    served = Image.open(io.BytesIO(client.get(f"/v/shop-a{path}", headers=IP).data))
+    served = Image.open(io.BytesIO(client.get(f"/v/shop-a{path}", headers=_auth(tokens["a_admin"])).data))
     assert not dict(served.getexif()), "EXIF（含 GPS）要全部清掉"
     assert served.size == (300, 400), "照 EXIF 的方向轉正之後才丟掉 EXIF"
 
@@ -320,9 +344,9 @@ def test_client_ip_ignores_what_the_visitor_wrote_in_front(client, monkeypatch):
         return {"X-Forwarded-For": f"{fake},{real}, 172.71.81.179, 10.29.8.12"}
 
     # 每次換一個假的「第一段」，限流照樣算在同一個真 IP 上。
-    for i in range(intro_public.INTRO_PER_MINUTE):
-        assert client.get("/v/shop-a/api/public/mmg/1", headers=header(f"1.2.3.{i}")).status_code == 200
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=header("9.9.9.9")).status_code == 429
+    for i in range(intro_public.VIEWS_PER_MINUTE):
+        assert _view(client, header(f"1.2.3.{i}")).status_code == 204
+    assert _view(client, header("9.9.9.9")).status_code == 429
 
     # 塞一長串假值也擠不掉右邊可信的那一段。
     long_fake = ", ".join(f"5.5.5.{i % 250}" for i in range(400))
@@ -356,49 +380,6 @@ def test_the_source_is_read_by_counting_proxies_from_the_right(header, expected)
 
     req = Request(EnvironBuilder(headers={"X-Forwarded-For": header}).get_environ())
     assert ip_limit.client_ip(req)[0] == expected
-
-
-def test_unpublishing_a_script_hides_its_intro_right_away(client, tokens):
-    """劇本管理存檔（下架）之後，簡介頁的快取要在 commit 之後清掉。"""
-    h = _auth(tokens["a_admin"])
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 200   # 先進快取
-    item = client.get("/v/shop-a/api/admin/mmg", headers=h).get_json()
-    m = next(x for x in (item if isinstance(item, list) else item.get("items", [])) if x["id"] == 1)
-    m["status"] = "inactive"
-    r = client.put("/v/shop-a/api/admin/mmg/1", headers=h, json=m)
-    assert r.status_code == 200, r.get_json()
-    assert client.get("/v/shop-a/api/public/mmg/1", headers=IP).status_code == 404
-
-
-
-def test_daily_db_budget_caps_cache_misses_but_not_cached_views(client, monkeypatch):
-    """很多 IP 各猜一個沒查過的編號：每一次都是快取沒有的。每天的總量上限擋這個。"""
-    import intro_public
-    from db.connection import pool
-
-    monkeypatch.setattr(intro_public, "DB_BUDGET_PER_DAY", 3)
-    ips = iter(f"36.227.0.{i}" for i in range(1, 50))
-    def get(path):
-        return client.get(path, headers={"X-Forwarded-For": next(ips)})
-
-    assert get("/v/shop-a/api/public/mmg/1").status_code == 200        # 第 1 次查：放進快取
-    assert get("/v/shop-a/api/public/mmg/901").status_code == 404      # 第 2 次
-    assert get("/v/shop-a/api/public/mmg/902").status_code == 404      # 第 3 次
-    r = get("/v/shop-a/api/public/mmg/903")                            # 額度用完
-    assert r.status_code == 503 and int(r.headers["Retry-After"]) >= 1
-
-    def boom(*_a, **_k):
-        raise AssertionError("額度用完之後不該再連資料庫")
-    monkeypatch.setattr(pool, "connection", boom)
-    assert get("/v/shop-a/api/public/mmg/904").status_code == 503
-    assert get("/v/shop-a/api/public/mmg/1").status_code == 200, "快取裡有的照常顯示"
-    monkeypatch.undo()
-
-    monkeypatch.setattr(intro_public, "DB_BUDGET_PER_DAY", 3)
-    assert get("/v/shop-b/api/public/mmg/1").status_code == 200, "別家店的額度另外算"
-    import datetime as dt
-    monkeypatch.setattr(intro_public, "_today", lambda: dt.date(2099, 1, 1))
-    assert get("/v/shop-a/api/public/mmg/905").status_code == 404, "隔天歸零"
 
 
 # ── 角色 ───────────────────────────────────────────────────────
@@ -444,18 +425,17 @@ def test_character_image_is_public_only_while_on_shelf_and_goes_with_its_charact
     r = client.put(f"/v/shop-a/api/admin/mmg/1/characters/{cid}/image", headers=h, data=_png((3000, 2000)))
     assert r.status_code == 200, r.get_json()
     path = r.get_json()["characters"][0]["image_path"]
-    img = client.get(f"/v/shop-a{path}", headers=IP)
+    img = client.get(f"/v/shop-a{path}", headers=h)
     assert img.status_code == 200 and img.mimetype == "image/webp"
     assert Image.open(io.BytesIO(img.data)).size == (800, 533), "角色圖縮得比封面小"
-    assert client.get(f"/v/shop-a{path.replace('/mmg/1/', '/mmg/2/')}", headers=IP).status_code == 404, \
+    assert client.get(f"/v/shop-a{path.replace('/mmg/1/', '/mmg/2/')}", headers=h).status_code == 404, \
         "角色圖要對得上是哪一齣"
+    public = _public(pg_cluster)
+    assert public[public["intro/1.json"]["characters"][0]["image_path"][1:]] == img.data
 
     _sql(pg_cluster["shop_a"], "UPDATE mmg SET status = 'inactive' WHERE id = 1")
-    import intro_public, tenancy
-    with tenancy.use("shop-a"):
-        intro_public.invalidate()
-    assert client.get(f"/v/shop-a{path}", headers=IP).status_code == 404, "下架的劇本，角色圖也不公開"
-    assert client.get(f"/v/shop-a{path.replace('/api/public/', '/api/admin/')}", headers=h).status_code == 200
+    assert _public(pg_cluster) == {}, "下架的劇本，角色圖也不公開"
+    assert client.get(f"/v/shop-a{path}", headers=h).status_code == 200
 
     gone = client.delete(f"/v/shop-a/api/admin/mmg/1/characters/{cid}/image", headers=h).get_json()
     assert gone["characters"][0]["image_path"] is None
@@ -474,29 +454,6 @@ def test_character_image_needs_admin_and_rejects_non_images(client, tokens):
     assert r.status_code == 400 and "不是圖片" in r.get_json()["error"]
     assert client.put("/v/shop-a/api/admin/mmg/1/characters/999999/image",
                       headers=_auth(tokens["a_admin"]), data=_png()).status_code == 404
-
-
-def test_one_page_view_costs_one_database_query_however_many_images(client, tokens, monkeypatch):
-    """一齣 10 個角色的劇本：圖要在看簡介那一次就一起撈進快取，不能每張圖各查一次。"""
-    import intro_public
-    from db.connection import pool
-
-    h = _auth(tokens["a_admin"])
-    _put_intro(client, tokens["a_admin"], characters=[{"name": f"角色{i}"} for i in range(10)])
-    for c in _characters(client, tokens["a_admin"]):
-        client.put(f"/v/shop-a/api/admin/mmg/1/characters/{c['id']}/image", headers=h, data=_png((200, 200)))
-    client.put("/v/shop-a/api/admin/mmg/1/cover", headers=h, data=_png((200, 200)))
-
-    body = client.get("/v/shop-a/api/public/mmg/1", headers=IP).get_json()
-    paths = [body["cover_path"]] + [c["image_path"] for c in body["characters"]]
-    assert all(paths) and len(paths) == 11
-
-    def boom(*_a, **_k):
-        raise AssertionError("圖片應該已經在快取裡")
-    monkeypatch.setattr(pool, "connection", boom)
-    for p in paths:
-        assert client.get(f"/v/shop-a{p}", headers=IP).status_code == 200, p
-    assert intro_public._budgets.for_tenant("shop-a").used == 1, "整頁只算一次資料庫查詢"
 
 
 def test_old_character_text_is_split_into_characters_once(pg_cluster):

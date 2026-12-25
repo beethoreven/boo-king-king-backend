@@ -49,7 +49,7 @@ boo-king-king/                 ← meta repo（不部署）
 - **登入憑證存在各店自己的資料庫。** A 店簽發的 session token 在 B 店的資料庫裡查不到。
 - **行程內的狀態一律按店家分開。** 快取、計數、旗標只要是跨請求共用的，都要用 `tenancy.PerTenant` 或 `tenancy.TableCache`；每店的設定一律從 `tenancy.current()` 讀，不直接讀 `os.environ`。`tests/test_tenant_state.py` 掃整個後端，出現沒按店家分開的狀態就失敗；`tests/test_cross_tenant.py` 用兩家測試店驗證結果分得開。
 
-刻意的取捨：一次部署、一次環境變數修改會同時打到所有正式店家。所以 demo 另外跑一個服務、push 就自動部署，當測試站用；共用服務關掉自動部署，在 demo 確認過才手動部署。每家店同時最多 3 條資料庫連線，免得一家店開賣搶位時把整台機器的名額用光，其他店連登入都卡住。
+刻意的取捨：一次部署、一次環境變數修改會同時打到所有正式店家。所以 demo 另外跑一個服務、push 就自動部署，當測試站用；共用服務關掉自動部署，在 demo 確認過才手動部署。每家店同時最多 3 條資料庫連線、最多處理 3 個請求（gunicorn 的執行緒數減一，`MAX_REQUESTS_PER_TENANT`），免得一家店開賣搶位時把整台機器的名額用光，其他店連登入都卡住。超過的請求馬上回 503 與 `Retry-After`，前端會自己等一下再送。
 
 ### 每次請求各自開連線，機房必須跟資料庫同區
 
@@ -64,6 +64,13 @@ boo-king-king/                 ← meta repo（不部署）
 - 建立預約時先拿這個場次的 advisory lock（鍵是「劇本＋日期＋時間」），拿到之後才數容量。容量是 `mmg.waitlist_limit` 組，包含已成立的那一組。主持人撞期另有一把 per-GM 的鎖；要拿好幾把鎖時一律依排序取得，避免死鎖。實作在 `db/bookings.py` 的 `_lock_slot` / `_lock_gms`。
 - 冪等鍵：`UNIQUE (request_id)` 加 `ON CONFLICT DO NOTHING`。前端在「按下送出」那一刻產生一組 UUID；日期、時間、主持人任一改變就換新的，否則改了日期再送會被當成同一筆。
 - 重試只在應用層做、以 `request_id` 為鍵。連線層或連線池層的自動重試會在不知道上一次有沒有成功的情況下再送一次，製造超賣。
+- 場次時間一律是整分。畫面與信件只講到分，鎖、容量與序位也要是同一個精度；收參數時擋一次，資料表的約束再擋一次。
+
+### 名額有限，每位玩家也有上限
+
+玩家自己訂場時，同時有幾筆還沒開演的、一小時內建立幾筆、最遠訂到幾天後都有上限，同一個時段一個人一筆。數字在各店的 `functions` 表（`player_max_open`、`player_max_per_hour`、`booking_max_days`），用 SQL 改。後台代訂、LINE 訂場、店家人員自己用網站訂場都不套用：看的是誰在操作，不是場次掛在誰名下。日曆、時段查詢與訂場用同一個最遠日期（`db/schedule.py`），畫面才不會選得到卻訂不下去。
+
+登記訂金收足時會自動變成已成立，前提是這時候沒有撞到別的成立場次。撞到的話錢照記、狀態不動，原因回給畫面，由管理員決定。
 
 ### 每日與每週批次從外面觸發
 
@@ -76,7 +83,8 @@ boo-king-king/                 ← meta repo（不部署）
 | `waitlist_expired` | 候補掛超過 3 天、而且正選還在 → 取消 | 介面明寫「候補將於三天後自動失效」，承諾跳票 |
 | `listing` | 劇本上下架狀態落地 | 只影響管理員看到的欄位；玩家端每次查詢即時算 |
 | `audit_purged` | 刪掉超過 180 天的管理操作紀錄 | 紀錄留超過說好的保留期限 |
-| `intro_views_saved`／`intro_views_purged` | 簡介頁瀏覽紀錄寫進資料庫、刪掉超過 90 天的 | 暫存在記憶體的紀錄要等累積夠多才寫；舊的留超過隱私權政策寫的 90 天 |
+| `intro_views_saved`／`intro_views_purged` | 簡介頁瀏覽紀錄寫進資料庫、刪掉超過 90 天的 | 暫存在記憶體的紀錄要等有人登入操作才寫；舊的留超過隱私權政策寫的 90 天 |
+| `published` | 公開的簡介內容跟前端站比對，補上差別 | 直接用 SQL 改的價錢、功能組態，要等下一次有人存檔才會反映到簡介頁 |
 
 - **為什麼從外面觸發：** Render 免費方案會讓服務休眠，睡著的行程裡沒有計時器會醒來，所以由 cron-job.org 打 HTTP。
 - **為什麼塞進同一次請求：** 每次請求都可能要付一次冷啟動，拆成好幾支排程就要把服務叫醒好幾次。這幾件事不是幾個排程。
@@ -84,17 +92,26 @@ boo-king-king/                 ← meta repo（不部署）
 - **漏跑看得出來：** 排程版只往回看兩天；管理員介面的「場次整理」做同一件事，但處理今天以前的全部場次。回應裡的 `stale_booked` 是健康指標，正常永遠是 0，不是 0 就代表漏跑過。
 - ★ **冷啟動會撞上逾時：** 免費方案冷啟動約 30 秒，cron-job.org 免費方案等 30 秒就斷線，連續失敗超過 25 次還會自動停用那個工作。服務在 00:00 是睡著的話，每晚都會逾時，大約 25 天後排程就被安靜地關掉。服務醒著時整批在零點幾秒內跑完，所以要解的不是「任務太慢」，是「別在它睡著時打它」：保活窗口包住 00:00，或不保活的服務在 23:50、23:55 各暖機一次（第二次一定成功，連續失敗數歸零）。逾時的那一次一律當作沒跑：客戶端斷線之後 Render 會不會照送那個請求，沒有證據。
 
-每週批次（`/api/jobs/weekly`）是另一支端點，因為頻率不同。它把每個人的異常點數減 1，並把已到期的停權落地。異常點數是 `auth_utils/guard.py` 的累進停權：每個帳號各自限流，違規就記點，點數對照 `abuse_rule` 表決定停權多久。點數只增不減的話，偶爾誤觸的老客人遲早會被封，所以要每週遞減。這一支漏跑沒關係（點數多留一週，下次補回來），但這正是要把它排在最便宜時間的理由：排在保活窗口外會撞冷啟動、多叫醒一次服務，換到的東西是零。
+每週批次（`/api/jobs/weekly`）是另一支端點，因為頻率不同。它把每個人的異常點數減 1，並把已到期的停權落地。異常點數是 `auth_utils/guard.py` 的累進停權：每個帳號各自限流，違規就記點（不間斷地持續時每 5 分鐘再記一次），點數對照 `abuse_rule` 表決定停權多久。點數只增不減的話，偶爾誤觸的老客人遲早會被封，所以要每週遞減。這一支漏跑沒關係（點數多留一週，下次補回來），但這正是要把它排在最便宜時間的理由：排在保活窗口外會撞冷啟動、多叫醒一次服務，換到的東西是零。
 
-### 公開的劇本簡介頁
+### 公開的劇本簡介頁：存檔時推到前端站
 
-`/mmg/<id>` 不用登入。風險不是資料外洩（內容本來就公開），是被拿來叫醒資料庫、燒掉額度，所以 `intro_public.py` 讓大部分流量只打到記憶體：
+`/mmg/<id>` 不用登入，網址會拿去打廣告，誰都能一直重新整理。內容從這裡送的話，每一次瀏覽都用到這台機器的流量，還可能叫醒資料庫；而這些內容只有店家存檔時才會變。所以存檔時就把內容與圖片推一份到前端站（Cloudflare 的 Workers KV），瀏覽全部由那邊回，這個後端休眠時也看得到。
 
-- 內容與圖片都有快取；店家改了簡介會立刻作廢。
-- 每個 IP 限流，短時間內被擋太多次的 IP 會被封鎖一段時間。IP 的讀法與計數在 `ip_limit.py`，登入與註冊也用同一套。★ `X-Forwarded-For` 從右邊往左讀：Render 前面的代理會保留使用者自己偽造的第一段。
-- 每家店每天最多讓簡介頁查幾次資料庫（`INTRO_DB_BUDGET_PER_DAY`）。用完之後，快取裡沒有的頁面回 503，台北時間午夜歸零。擋的是「很多 IP 各猜一個編號」。
-- 瀏覽紀錄先暫存在記憶體，再整批寫進 `intro_view`，保留 90 天，跟隱私權政策寫的同一個數字。
-- 店家上傳的封面圖一律用 Pillow 重新編碼（`admin_utils/cover_image.py`），清掉 EXIF 與 GPS。
+- **推哪些靠比對。** `publish.py` 每次都拿「該公開的」（`db/intro.py` 的 `public_objects`）跟「已經放上去的」（`published_object` 表）比，補上差別。漏掉的下一次會自己補，下架的劇本與刪掉的圖也會跟著從前端站消失。跑的時機是管理員存檔後、服務啟動時、每日批次；同一家店同時只有一個在推。
+- **兩邊不共用金鑰。** 推的請求帶一張這家店自己簽的票券，綁定動作、名字與內容的雜湊，兩分鐘過期。前端站的 Worker 拿票券回來問 `/api/publish/verify`（純運算），說是才收。
+- **推不成功不影響存檔。** 修改已經存好了，回應裡的 `published` 是 `false`，畫面會說公開頁面還沒更新。狀況看 `/internal/idle-gap-stats` 的 `publish` 欄位。
+- **只有部署環境才推。** Render 會設 `RENDER=true`；本機與測試不推，要改用 `PUBLISH_INTRO=on` 或 `off`。
+
+瀏覽紀錄由前端另外送一個不帶內容的請求來記（`/api/public/mmg/<id>/view`），先放在記憶體，等有人登入操作、資料庫本來就醒著時才寫進 `intro_view`，保留 90 天，跟隱私權政策寫的同一個數字。
+
+店家上傳的圖一律用 Pillow 重新編碼（`admin_utils/cover_image.py`），清掉 EXIF 與 GPS；先縮小再處理、同時只轉一張，免得一張大圖吃光所有店共用的記憶體。
+
+### 來源 IP 與限流
+
+登入、註冊、狀態查詢、登出、簡介頁的瀏覽紀錄都依 IP 限流，短時間內被擋太多次的 IP 會封鎖一段時間；已登入的 API 另外有每個帳號與每個 IP 的總量上限。讀法與計數在 `ip_limit.py`。★ `X-Forwarded-For` 要從右邊往左、照固定的代理層數讀：最左邊那幾段是使用者自己寫的。
+
+擋下一個請求要比服務一個請求便宜：查過已經不在的登入憑證、同一個人重複的「被拒」紀錄都先記在記憶體，不是每一次都開資料庫連線。
 
 ### 管理操作紀錄
 
@@ -159,7 +176,9 @@ boo-king-king/                 ← meta repo（不部署）
 | `app.py` | Flask 進入點與所有路由 |
 | `tenancy.py` | 店家設定的兩種寫法、`/v/<店家識別>` 前綴、`PerTenant` / `TableCache` |
 | `jobs.py` | 每日與每週批次 |
-| `intro_public.py`、`ip_limit.py` | 公開簡介頁；每個 IP 的讀法、計數與封鎖 |
+| `publish.py` | 把公開的簡介內容推到前端站 |
+| `intro_public.py`、`ip_limit.py` | 簡介頁的瀏覽紀錄；每個 IP 的讀法、計數與封鎖 |
+| `bounded.py`、`redact.py` | 行程內快取的筆數上限；寫進 log 之前遮掉密碼 |
 | `notifications.py`、`notify_events.py` | 通知信的寄送佇列；各事件的組信 |
 | `auth_utils/` | Google 登入與 session、權限檢查（`require_role`）、使用者名單與帳號狀態、每個帳號的限流與累進停權（`guard.py`）、登入與註冊的 IP 限流 |
 | `admin_utils/` | 管理員的劇本、場次、使用者操作；封面圖重新編碼；管理操作紀錄（`audit.py`） |
@@ -176,7 +195,7 @@ boo-king-king/                 ← meta repo（不部署）
 - **Neon 免費方案的用量取決於營業時段內最長的無人存取間隔。** Neon 閒置 5 分鐘就讓 compute 休眠：間隔常常超過 5 分鐘的話用量很寬鬆，沒超過的話會一路醒著、貼著每月上限。`GET /v/<店家識別>/internal/idle-gap-stats`（要帶 `X-Job-Token`）回報量到的間隔；量測只存在記憶體，寫資料庫會讓 compute 一直醒著，破壞要量的東西。
 - **共用服務一次部署、一次改環境變數，會同時影響所有正式店家**（改環境變數會重新啟動服務，所有店家斷線幾十秒）。
 - **行程重啟會掉還沒寄出的信。** 寄送走的是行程內的背景執行緒，不是外部工作佇列。以通知這個用途可以接受：掉一封的後果是有人晚點才知道，不是資料錯。★ 哪天通知變成不能掉的東西（例如寄付款連結），這個取捨要重新做。
-- **Brevo 免費方案每天 300 封。**寄送結果只看得到 `/internal/idle-gap-stats` 的 `notifications` 欄位（`sent` / `failed` / `dropped` / `queued`）。
+- **Brevo 免費方案每天 300 封，所有店共用。**每家店自己一天的上限在 `functions` 表的 `mail_max_per_day`（預設 100，一封信寄給三個人算三封）。寄送結果只看得到 `/internal/idle-gap-stats` 的 `notifications` 欄位（`sent` / `failed` / `dropped` / `over_quota` / `queued`）。
 
 ---
 
@@ -296,10 +315,9 @@ Render 服務的建法（逐欄填什麼、兩個服務的差別）在 meta repo
 | `BREVO_TIMEOUT_SECONDS` | ⬜ | | 預設 10。Brevo 單次呼叫的逾時秒數 |
 | `DB_MAX_CONCURRENT` | ⬜ | | 預設 5。每個 worker 同時最多幾條資料庫連線 |
 | `DB_MAX_CONCURRENT_PER_TENANT` | ⬜ | | 每家店同時最多幾條。預設：只有一家店時等於 `DB_MAX_CONCURRENT`，好幾家時是 3 |
-| `INTRO_RATE_PER_MINUTE` | ⬜ | | 預設 30。公開簡介頁每個 IP 每分鐘最多幾次 |
-| `INTRO_COVER_RATE_PER_MINUTE` | ⬜ | | 預設 120。簡介頁封面圖另計 |
-| `INTRO_CACHE_TTL_SECONDS` | ⬜ | | 預設 60。簡介頁內容的快取秒數 |
-| `INTRO_DB_BUDGET_PER_DAY` | ⬜ | | 預設 100。每家店每天最多讓簡介頁查幾次資料庫 |
+| `MAX_REQUESTS_PER_TENANT` | ⬜ | | 每家店同時最多處理幾個請求。預設：只有一家店時不限（0），好幾家時是 3。改 Start Command 的 `--threads` 時要跟著改成執行緒數減一 |
+| `INTRO_RATE_PER_MINUTE` | ⬜ | | 預設 30。簡介頁的瀏覽紀錄，每個 IP 每分鐘最多幾次 |
+| `PUBLISH_INTRO` | ⬜ | | `on` 或 `off`。預設：在 Render 上是 `on`，其他地方是 `off` |
 | `LINE_TIMEOUT_SECONDS` | ⬜ | | 預設 5。呼叫 LINE API 的逾時秒數 |
 | `LINE_QUEUE_MAX` | ⬜ | | 預設 100。推播佇列上限 |
 | `LINE_TEMPLATE_CACHE_TTL_SECONDS` | ⬜ | | 預設 600。`line_template` 的快取秒數 |
@@ -386,7 +404,7 @@ Two lines of defence keep venues apart:
 - **Sign-in credentials live in each venue's own database.** A session token issued by venue A does not exist in venue B's database.
 - **In-process state is always split per venue.** Any cache, counter or flag shared across requests must use `tenancy.PerTenant` or `tenancy.TableCache`, and per-venue settings are always read through `tenancy.current()`, never straight from `os.environ`. `tests/test_tenant_state.py` scans the whole backend and fails on any state not split per venue; `tests/test_cross_tenant.py` checks with two test venues that results stay apart.
 
-The deliberate trade-off: one deploy, or one change to an environment variable, hits every live venue at once. So the demo runs as a separate service that deploys on every push and serves as staging, while the shared service has auto-deploy off and is deployed by hand once the demo checks out. Each venue may hold at most 3 database connections at a time, so one venue's ticket rush cannot use up the whole machine and leave other venues unable even to sign in.
+The deliberate trade-off: one deploy, or one change to an environment variable, hits every live venue at once. So the demo runs as a separate service that deploys on every push and serves as staging, while the shared service has auto-deploy off and is deployed by hand once the demo checks out. Each venue may hold at most 3 database connections and have at most 3 requests in progress (gunicorn's thread count minus one, `MAX_REQUESTS_PER_TENANT`), so one venue's ticket rush cannot use up the whole machine and leave other venues unable even to sign in. Requests beyond that get an immediate 503 with `Retry-After`, and the frontend waits and resends on its own.
 
 ### A Connection per Request, So the Server Must Share a Region with the Database
 
@@ -401,6 +419,13 @@ A fresh connection per request means every request pays the cost of establishing
 - Creating a booking first takes the session's advisory lock (keyed by script + date + time) and only then counts capacity. Capacity is `mmg.waitlist_limit` groups, including the confirmed one. Game-master double-booking has its own per-GM lock; whenever several locks are needed they are taken in sorted order, so they cannot deadlock. See `_lock_slot` / `_lock_gms` in `db/bookings.py`.
 - Idempotency key: `UNIQUE (request_id)` with `ON CONFLICT DO NOTHING`. The frontend generates a UUID the moment "submit" is pressed, and a new one whenever the date, time or game master changes — otherwise resubmitting with a different date would count as the same booking.
 - Retries happen only at the application level, keyed by `request_id`. Automatic retries at the connection or pool level resend without knowing whether the first attempt succeeded, which is how overselling happens.
+- Session times are always whole minutes. Screens and emails only speak in minutes, so locks, capacity and queue positions must use the same precision; it is checked once when parameters arrive and again by a table constraint.
+
+### Places Are Limited, and So Is Each Player
+
+When players book for themselves there is a cap on how many upcoming bookings they hold, how many they create per hour and how many days ahead they can book, and one person gets one entry per slot. The numbers live in each venue's `functions` table (`player_max_open`, `player_max_per_hour`, `booking_max_days`) and are changed with SQL. Bookings made from the back office, through LINE, or by staff using the site themselves are exempt: what matters is who is acting, not whose name the booking is under. The calendar, slot lookups and booking share one furthest date (`db/schedule.py`), so nobody can pick a day that then refuses to book.
+
+Recording a full deposit confirms the booking automatically, provided it does not clash with another confirmed session at that moment. If it does, the money is still recorded, the status stays put, and the reason is returned to the screen for the admin to decide.
 
 ### Daily and Weekly Batches Are Triggered from Outside
 
@@ -413,7 +438,8 @@ The daily batch in `jobs.py` does the following in one request, each step in its
 | `waitlist_expired` | Waitlist entries older than 3 days while the confirmed group still stands → cancel | The UI promises "waitlist entries expire after three days"; the promise breaks |
 | `listing` | Persist the listed/delisted status | Only affects a column admins see; the player side computes it live on every query |
 | `audit_purged` | Delete admin audit-log entries older than 180 days | Entries are kept past the promised retention period |
-| `intro_views_saved` / `intro_views_purged` | Write buffered intro-page views to the database; delete those older than 90 days | Buffered views wait in memory until enough pile up; old ones outlive the 90 days the privacy policy states |
+| `intro_views_saved` / `intro_views_purged` | Write buffered intro-page views to the database; delete those older than 90 days | Buffered views wait in memory until someone signs in; old ones outlive the 90 days the privacy policy states |
+| `published` | Compare public intro content with the frontend site and fill in the difference | Prices or features changed directly with SQL only reach the intro page the next time someone saves |
 
 - **Why the trigger comes from outside:** a free Render service spins down when idle, and a sleeping process has no timer that will wake up, so cron-job.org calls it over HTTP.
 - **Why one request:** every request may pay a cold start, and separate schedules would wake the service once each. Several tasks are not several schedules.
@@ -421,17 +447,26 @@ The daily batch in `jobs.py` does the following in one request, each step in its
 - **A missed run is visible:** the scheduled run only looks back two days; the admin "tidy sessions" button does the same job across every session before today. `stale_booked` in the response is a health signal that is always 0 in normal operation; anything else means a run was missed.
 - ★ **Cold starts collide with the timeout:** a cold start on the free plan takes about 30 seconds, cron-job.org's free plan hangs up after 30, and it deactivates a job after more than 25 consecutive failures. If the service is asleep at 00:00, the call times out every night and the schedule is quietly switched off about 25 days later. Awake, the whole batch finishes in a fraction of a second — so the thing to fix is not "the task is slow" but "don't call it while it is asleep": a keep-alive window that covers 00:00, or, for a service not kept awake, warm-up calls at 23:50 and 23:55 (the second always succeeds and resets the failure streak). A timed-out run is always treated as not having run: there is no evidence about whether Render still forwards the request after the client hangs up.
 
-The weekly batch (`/api/jobs/weekly`) is a separate endpoint because it runs at a different frequency. It lowers everyone's abuse points by one and lands expired suspensions. Abuse points belong to the escalating suspension in `auth_utils/guard.py`: each account has its own rate limit, violations earn points, and the point total is looked up in the `abuse_rule` table to decide how long a suspension lasts. If points only ever rose, a long-standing customer who misfires now and then would eventually be banned, hence the weekly decay. Missing a run is harmless (points stay a week longer and the next run catches up) — which is exactly why it should be scheduled at the cheapest time: outside the keep-alive window it meets a cold start and wakes the service once more, in exchange for nothing.
+The weekly batch (`/api/jobs/weekly`) is a separate endpoint because it runs at a different frequency. It lowers everyone's abuse points by one and lands expired suspensions. Abuse points belong to the escalating suspension in `auth_utils/guard.py`: each account has its own rate limit, violations earn points (again every 5 minutes while they continue), and the point total is looked up in the `abuse_rule` table to decide how long a suspension lasts. If points only ever rose, a long-standing customer who misfires now and then would eventually be banned, hence the weekly decay. Missing a run is harmless (points stay a week longer and the next run catches up) — which is exactly why it should be scheduled at the cheapest time: outside the keep-alive window it meets a cold start and wakes the service once more, in exchange for nothing.
 
-### The Public Script Intro Page
+### The Public Script Intro Page: Pushed to the Frontend Site on Save
 
-`/mmg/<id>` needs no sign-in. The risk is not a data leak (the content is public anyway) but being used to wake the database and burn the allowance, so `intro_public.py` keeps most traffic in memory:
+`/mmg/<id>` needs no sign-in, its URL is used in advertising, and anyone can keep reloading it. Served from here, every view would use this machine's bandwidth and might wake the database — yet the content only changes when a venue saves. So saving pushes a copy of the content and images to the frontend site (Cloudflare Workers KV), which answers every view, even while this backend is asleep.
 
-- Content and images are cached; a venue editing its intro invalidates the cache immediately.
-- Rate limits per IP; an IP blocked too often in a short time is shut out for a while. How the IP is read and counted lives in `ip_limit.py`, which sign-in and registration also use. ★ `X-Forwarded-For` is read from the right: the proxy in front of Render keeps whatever first entry the user forged.
-- Each venue's intro pages may query the database only so many times a day (`INTRO_DB_BUDGET_PER_DAY`). Once that is used up, pages not in the cache return 503 until midnight Taipei time. This stops "many IPs each guessing one id".
-- Page views are buffered in memory and written to `intro_view` in batches, kept for 90 days — the same number the privacy policy states.
-- Cover images uploaded by a venue are always re-encoded with Pillow (`admin_utils/cover_image.py`), stripping EXIF and GPS data.
+- **What to push is decided by comparison.** `publish.py` compares what should be public (`public_objects` in `db/intro.py`) with what is already there (the `published_object` table) and fills in the difference. Anything missed is caught up next time, and delisted scripts and deleted images disappear from the site as well. It runs after an admin saves, when the service starts, and in the daily batch; only one push per venue runs at a time.
+- **The two sides share no key.** Each push carries a ticket signed by the venue itself, bound to the action, the name and a hash of the content, valid for two minutes. The frontend's Worker brings it back to `/api/publish/verify` (pure computation) and only accepts the content if the answer is yes.
+- **A failed push never fails the save.** The change is stored; `published` in the response is `false` and the screen says the public page has not caught up yet. See the `publish` field of `/internal/idle-gap-stats`.
+- **Only deployments push.** Render sets `RENDER=true`; local runs and tests do not push. Override with `PUBLISH_INTRO=on` or `off`.
+
+Page views are recorded by a separate, empty request from the frontend (`/api/public/mmg/<id>/view`), kept in memory and written to `intro_view` when someone is signed in and the database is awake anyway. They are kept for 90 days — the same number the privacy policy states.
+
+Images uploaded by a venue are always re-encoded with Pillow (`admin_utils/cover_image.py`), stripping EXIF and GPS data; they are shrunk before anything else and converted one at a time, so one large picture cannot use up the memory every venue shares.
+
+### Source IPs and Rate Limits
+
+Sign-in, registration, status checks, sign-out and intro-page view records are rate limited per IP, and an IP blocked too often in a short time is shut out for a while; signed-in API calls have their own caps per account and per IP. Reading and counting live in `ip_limit.py`. ★ `X-Forwarded-For` must be read from the right, counting a fixed number of proxies: the leftmost entries are whatever the user wrote.
+
+Turning a request away should cost less than serving one: credentials already known to be gone and repeated "denied" records from the same person are kept in memory instead of opening a database connection every time.
 
 ### Admin Audit Log
 
@@ -496,7 +531,9 @@ After generating the lock files, confirm every package has a ready-made build fo
 | `app.py` | Flask entry point and every route |
 | `tenancy.py` | The two configuration formats, the `/v/<venue id>` prefix, `PerTenant` / `TableCache` |
 | `jobs.py` | Daily and weekly batches |
-| `intro_public.py`, `ip_limit.py` | The public intro page; reading, counting and blocking IPs |
+| `publish.py` | Pushes public intro content to the frontend site |
+| `intro_public.py`, `ip_limit.py` | Intro-page view records; reading, counting and blocking IPs |
+| `bounded.py`, `redact.py` | Size limits for in-process caches; redacting passwords before anything is logged |
 | `notifications.py`, `notify_events.py` | The email sending queue; composing each event's email |
 | `auth_utils/` | Google sign-in and sessions, role checks (`require_role`), the user list and account status, per-account rate limits and escalating suspension (`guard.py`), IP rate limits for sign-in and registration |
 | `admin_utils/` | Admin operations on scripts, sessions and users; cover image re-encoding; the admin audit log (`audit.py`) |
@@ -513,7 +550,7 @@ After generating the lock files, confirm every package has a ready-made build fo
 - **Neon free-plan usage depends on the longest gap between accesses during business hours.** Neon suspends compute after 5 idle minutes: if gaps often exceed 5 minutes usage stays comfortable; if not, compute stays awake all day and runs close to the monthly cap. `GET /v/<venue id>/internal/idle-gap-stats` (requires `X-Job-Token`) reports the measured gaps; the measurements live only in memory, since writing them to the database would keep compute awake and destroy what is being measured.
 - **On the shared service, one deploy or one environment-variable change affects every live venue at once** (changing environment variables restarts the service, dropping every venue for tens of seconds).
 - **A process restart loses emails not yet sent.** Sending runs on an in-process background thread, not an external job queue. For notifications that is acceptable: losing one means someone learns a little later, not that data is wrong. ★ If notifications ever become something that must not be lost (payment links, say), this trade-off has to be revisited.
-- **Brevo's free plan allows 300 emails a day.** Delivery results are only visible in the `notifications` field of `/internal/idle-gap-stats` (`sent` / `failed` / `dropped` / `queued`).
+- **Brevo's free plan allows 300 emails a day, shared by every venue.** Each venue's own daily cap is `mail_max_per_day` in the `functions` table (100 by default; one email to three people counts as three). Delivery results are only visible in the `notifications` field of `/internal/idle-gap-stats` (`sent` / `failed` / `dropped` / `over_quota` / `queued`).
 
 ---
 
@@ -633,10 +670,9 @@ Pick one of the two configuration formats (details in `.env.example` and at the 
 | `BREVO_TIMEOUT_SECONDS` | ⬜ | | Default 10. Timeout of one Brevo call |
 | `DB_MAX_CONCURRENT` | ⬜ | | Default 5. Most database connections one worker holds at a time |
 | `DB_MAX_CONCURRENT_PER_TENANT` | ⬜ | | Most connections one venue holds at a time. Default: equal to `DB_MAX_CONCURRENT` with one venue, 3 with several |
-| `INTRO_RATE_PER_MINUTE` | ⬜ | | Default 30. Requests per minute per IP on the public intro page |
-| `INTRO_COVER_RATE_PER_MINUTE` | ⬜ | | Default 120. Counted separately for intro cover images |
-| `INTRO_CACHE_TTL_SECONDS` | ⬜ | | Default 60. Cache lifetime of intro page content |
-| `INTRO_DB_BUDGET_PER_DAY` | ⬜ | | Default 100. Most database queries the intro page may make per venue per day |
+| `MAX_REQUESTS_PER_TENANT` | ⬜ | | Most requests one venue has in progress at a time. Default: unlimited (0) with one venue, 3 with several. When `--threads` in the start command changes, set this to the thread count minus one |
+| `INTRO_RATE_PER_MINUTE` | ⬜ | | Default 30. Intro-page view records per minute per IP |
+| `PUBLISH_INTRO` | ⬜ | | `on` or `off`. Default: `on` on Render, `off` everywhere else |
 | `LINE_TIMEOUT_SECONDS` | ⬜ | | Default 5. Timeout of one LINE API call |
 | `LINE_QUEUE_MAX` | ⬜ | | Default 100. Cap on the push queue |
 | `LINE_TEMPLATE_CACHE_TTL_SECONDS` | ⬜ | | Default 600. Cache lifetime of `line_template` |
