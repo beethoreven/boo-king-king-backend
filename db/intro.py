@@ -27,9 +27,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 
 from db import functions
+
+log = logging.getLogger(__name__)
 
 # 字數上限。超過就擋下來並說清楚上限是多少，不要默默截斷——截斷的話，
 # 店家貼了一大段、存檔成功，簡介頁卻少了後半段，他不會知道為什麼。
@@ -348,18 +351,30 @@ def get_character_image(cur, mmg_id: int, character_id: int, version: int) -> by
     return bytes(row[0]) if row and row[0] is not None else None
 
 
+# 24 小時內最多存幾筆瀏覽紀錄。這是出事時追查用的，不是統計；它不用登入就會產生，沒有總量
+# 上限的話，從很多來源一直送就能塞滿資料庫的空間，整家店都不能再寫入。一筆不到 1 KB、保留
+# 90 天，這個數字最多佔六十幾 MB。
+VIEWS_PER_DAY = 1_000
+
+
 def insert_views(cur, rows: list[tuple]) -> int:
-    """把暫存在記憶體的瀏覽紀錄一次寫進來。rows 是 (mmg_id, ip, forwarded_for,
-    user_agent, viewed_at)。
+    """把暫存在記憶體的瀏覽紀錄一次寫進來，回傳寫了幾筆。rows 是 (mmg_id, ip,
+    forwarded_for, user_agent, viewed_at)。超過 VIEWS_PER_DAY 的不存，留下的是最早的那些。
 
     ★ 先過濾掉已經不存在的劇本：紀錄暫存的期間劇本可能被刪了，外鍵會讓整批
       寫入失敗——為了一筆舊紀錄丟掉一整批，不划算。
     """
     if not rows:
         return 0
+    cur.execute("SELECT count(*) FROM intro_view WHERE viewed_at > NOW() - interval '1 day'")
+    room = max(0, VIEWS_PER_DAY - cur.fetchone()[0])
     cur.execute("SELECT id FROM mmg WHERE id = ANY(%s)", (list({r[0] for r in rows}),))
     alive = {r[0] for r in cur.fetchall()}
-    keep = [r for r in rows if r[0] in alive]
+    known = [r for r in rows if r[0] in alive]
+    keep = known[:room]
+    if len(keep) < len(known):
+        log.warning("簡介頁瀏覽紀錄一天最多存 %d 筆，這次有 %d 筆沒存",
+                    VIEWS_PER_DAY, len(known) - len(keep))
     if keep:
         cur.executemany(
             "INSERT INTO intro_view (mmg_id, ip, forwarded_for, user_agent, viewed_at) "

@@ -103,7 +103,7 @@ boo-king-king/                 ← meta repo（不部署）
 - **推不成功不影響存檔。** 修改已經存好了，回應裡的 `published` 是 `false`，畫面會說公開頁面還沒更新。狀況看 `/internal/idle-gap-stats` 的 `publish` 欄位。
 - **只有部署環境才推。** Render 會設 `RENDER=true`；本機與測試不推，要改用 `PUBLISH_INTRO=on` 或 `off`。
 
-瀏覽紀錄由前端另外送一個不帶內容的請求來記（`/api/public/mmg/<id>/view`），先放在記憶體，等有人登入操作、資料庫本來就醒著時才寫進 `intro_view`，保留 90 天，跟隱私權政策寫的同一個數字。
+瀏覽紀錄由前端另外送一個不帶內容的請求來記（`/api/public/mmg/<id>/view`），先放在記憶體，等有人登入操作、資料庫本來就醒著時才寫進 `intro_view`（一家店一天最多 1,000 筆），保留 90 天，跟隱私權政策寫的同一個數字。
 
 店家上傳的圖一律用 Pillow 重新編碼（`admin_utils/cover_image.py`），清掉 EXIF 與 GPS；先縮小再處理、同時只轉一張，免得一張大圖吃光所有店共用的記憶體。
 
@@ -458,7 +458,7 @@ The weekly batch (`/api/jobs/weekly`) is a separate endpoint because it runs at 
 - **A failed push never fails the save.** The change is stored; `published` in the response is `false` and the screen says the public page has not caught up yet. See the `publish` field of `/internal/idle-gap-stats`.
 - **Only deployments push.** Render sets `RENDER=true`; local runs and tests do not push. Override with `PUBLISH_INTRO=on` or `off`.
 
-Page views are recorded by a separate, empty request from the frontend (`/api/public/mmg/<id>/view`), kept in memory and written to `intro_view` when someone is signed in and the database is awake anyway. They are kept for 90 days — the same number the privacy policy states.
+Page views are recorded by a separate, empty request from the frontend (`/api/public/mmg/<id>/view`), kept in memory and written to `intro_view` when someone is signed in and the database is awake anyway, at most 1,000 a day per venue. They are kept for 90 days — the same number the privacy policy states.
 
 Images uploaded by a venue are always re-encoded with Pillow (`admin_utils/cover_image.py`), stripping EXIF and GPS data; they are shrunk before anything else and converted one at a time, so one large picture cannot use up the memory every venue shares.
 

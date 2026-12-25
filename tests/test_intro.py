@@ -316,6 +316,27 @@ def test_daily_job_writes_the_rest_and_purges_old_rows(client, pg_cluster):
     assert [row[1] for row in _views(pg_cluster["shop_b"])] == ["203.0.113.5"]
 
 
+def test_only_so_many_views_are_stored_a_day(client, pg_cluster, monkeypatch, caplog):
+    """不用登入就能產生的紀錄不能塞滿資料庫。更早以前的不算在今天的額度裡。"""
+    from db import intro
+
+    monkeypatch.setattr(intro, "VIEWS_PER_DAY", 5)
+    url = pg_cluster["shop_a"]
+    _sql(url, "INSERT INTO intro_view (mmg_id, ip, viewed_at) "
+         "SELECT 1, '192.0.2.1', NOW() - interval '2 days' FROM generate_series(1, 9)")
+
+    def save():
+        r = client.post("/v/shop-a/api/jobs/daily", headers={"X-Job-Token": STORES["shop-a"]["job_token"]})
+        return r.get_json()["intro_views_saved"]
+
+    for n in range(8):
+        _view(client, {"X-Forwarded-For": f"198.51.100.{n}"})
+    assert save() == 5 and "有 3 筆沒存" in caplog.text
+    assert [row[1] for row in _views(url)][-5:] == [f"198.51.100.{n}" for n in range(5)], "留最早的"
+    _view(client)
+    assert save() == 0
+
+
 def test_uploaded_photo_loses_its_gps_location(client, tokens):
     """手機照片的 EXIF 常有 GPS 座標；公開的封面圖不能把店（或家）的位置帶出去。"""
     from PIL.TiffImagePlugin import IFDRational as R
