@@ -108,6 +108,7 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     "booking.create": ("新增場次", "booking"),
     "booking.update": ("修改場次", "booking"),
     "booking.cancel": ("取消預約", "booking"),
+    "booking.cancel_all": ("取消某人所有未開演的預約", "user"),
     "booking.status": ("改預約狀態", "booking"),
     "booking.gm_confirm": ("主持人確認場次", "booking"),
     "booking.tidy": ("場次整理", None),

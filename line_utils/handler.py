@@ -182,6 +182,8 @@ def handle_command(cur, text: str, webhook_event_id: str, *,
             # single 模式下後端自己填主持人，這裡不表達意見。
             gm_user_ids=[None, None, None, None],
             request_id=request_id_for(webhook_event_id),
+            # LINE 訂的場全部掛在下指令的店家人員名下，套玩家的每人上限會擋到店家自己。
+            player_limits=False,
         )
     except BookingError as exc:
         # 後端的訊息是寫給管理員看的（帶劇本名、主持人名）。群組裡有別的

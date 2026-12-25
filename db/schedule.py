@@ -9,7 +9,8 @@
          （補登已經發生的場），忙碌日跟著同一條規矩，只是要先過一個對話框。
          那條路傳 allow_closed_slot=True，整段排期判斷都不會跑到。
 
-    0. 上下架區間（mmg.start_booking / end_booking）
+    0. 最遠可以訂到哪天（functions 的 booking_max_days），以及
+       上下架區間（mmg.start_booking / end_booking）
        絕對外框。區間外一律不開，下面三層都翻不過來。
        start_booking 是「時刻」不是「日期」：開放當天只有開放預約時間
        之後的場次算數，同一天更早的時段仍然不開。
@@ -55,7 +56,7 @@ negative 只換掉第 2、3 層：第 0 層上下架、第 1 層例外照常生�
 
 from __future__ import annotations
 
-from datetime import date, time
+from datetime import date, time, timedelta
 
 from db import busy, functions, slot_cache
 
@@ -71,8 +72,17 @@ from db import busy, functions, slot_cache
 ALL_DAY = tuple(time(h, m) for h in range(24) for m in (0, 30))
 
 
-def open_times(cur, mmg_id: int, session_date: date) -> list[time] | None:
+def last_bookable_day(cur, now) -> date:
+    """玩家最遠可以訂到哪一天（含）。now 是資料庫眼中的台北此刻。"""
+    return now.date() + timedelta(days=functions.booking_max_days(cur))
+
+
+def open_times(cur, mmg_id: int, session_date: date, *,
+               limit_days: bool = True) -> list[time] | None:
     """這一天開放的時段清單。不開放（任何一層擋下）時回傳 None。
+
+    limit_days=False：不套用「最遠可以訂到哪天」。給店家人員訂場用，他們常常要排
+    很久以後的場；玩家的畫面與玩家的訂場一律用預設值，兩邊才會一致。
 
     ★ 沒有「還沒設定所以不限制」這種例外。start_booking 是 NOT NULL，
       每一齣劇本一定有上架日；沒有排定任何星期或特例的劇本就是全部關閉。
@@ -101,6 +111,8 @@ def open_times(cur, mmg_id: int, session_date: date) -> list[time] | None:
     if row is None:
         return None
     start, end, now = row
+    if limit_days and session_date > last_bookable_day(cur, now):
+        return None
     if session_date < start.date():
         return None
     if end is not None and session_date > end.date():
@@ -182,9 +194,10 @@ def _bookable(times, session_date: date, start, end, now) -> list[time] | None:
     return times or None
 
 
-def is_open(cur, mmg_id: int, session_date: date, session_time: time) -> bool:
-    """這個 (日期, 時間) 能不能預約。"""
-    times = open_times(cur, mmg_id, session_date)
+def is_open(cur, mmg_id: int, session_date: date, session_time: time, *,
+            limit_days: bool = True) -> bool:
+    """這個 (日期, 時間) 能不能預約。limit_days 見 open_times。"""
+    times = open_times(cur, mmg_id, session_date, limit_days=limit_days)
     if times is None:
         return False
     # 只比時與分。資料庫存的是 TIME，前端送的是 HH:MM，兩邊都不帶秒；
@@ -193,11 +206,11 @@ def is_open(cur, mmg_id: int, session_date: date, session_time: time) -> bool:
                for t in times)
 
 
-def calendar(cur, mmg_id: int, start: date, end: date) -> tuple[dict, bool]:
+def calendar(cur, mmg_id: int, start: date, end: date) -> tuple[dict, bool, date | None]:
     """一段期間內每個開放日期對應的時段，給前端日曆用。
 
-    回傳 (每天的時段, 有沒有設定過)。「有沒有設定過」跟著一起回，是為了
-    讓呼叫端一次往返就拿到兩件事——它跟日期資料來自同一批查詢。
+    回傳 (每天的時段, 有沒有設定過, 最遠可以訂到哪天)。後兩樣跟著一起回，是為了
+    讓呼叫端一次往返就拿到——它們跟日期資料來自同一批查詢。
 
     只回傳「有開」的日期；沒出現在結果裡的日期就是不開。讓前端用
     「有沒有這個 key」判斷，而不是回一堆 is_open=false 的空殼——
@@ -216,8 +229,9 @@ def calendar(cur, mmg_id: int, start: date, end: date) -> tuple[dict, bool]:
     )
     row = cur.fetchone()
     if row is None:
-        return {}, False
+        return {}, False, None
     lo, hi, now = row
+    last_day = last_bookable_day(cur, now)
 
     negative = functions.schedule_mode(cur) == "negative"
     cur.execute(
@@ -251,8 +265,11 @@ def calendar(cur, mmg_id: int, start: date, end: date) -> tuple[dict, bool]:
     # 今天本身要留，讓 _bookable 濾掉今天已經開始的場次。
     if now.date() > start:
         start = now.date()
+    # 「最遠可以訂到哪天」同樣直接夾掉範圍，跟 open_times 是同一個數字。
+    if last_day < end:
+        end = last_day
     if start > end:
-        return {}, configured
+        return {}, configured, last_day
 
     cur.execute(
         "SELECT exception_date, is_open, times FROM mmg_schedule_exception "
@@ -289,7 +306,7 @@ def calendar(cur, mmg_id: int, start: date, end: date) -> tuple[dict, bool]:
         if times:
             out[day.isoformat()] = [t.strftime("%H:%M") for t in sorted(times)]
         day = day.fromordinal(day.toordinal() + 1)
-    return out, configured
+    return out, configured, last_day
 
 
 # ── 管理員的寫入 ────────────────────────────────────────────

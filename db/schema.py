@@ -130,6 +130,39 @@ def _set_check(cur, table: str, name: str, check: str) -> None:
         sql.Identifier(name), sql.Identifier(table), sql.Literal(check)))
 
 
+def _set_check_when_clean(cur, table: str, name: str, check: str) -> None:
+    """既有資料全部符合才加上 CHECK 約束；有不符合的就先不加，把筆數印出來。
+
+    給「資料已經在跑了才補上的規則」用。直接加的話，只要有一列舊資料不符合，
+    ALTER TABLE 就會失敗，整個服務起不來。也不用 NOT VALID：那種約束照樣會檢查
+    被更新到的舊列，之後每日批次只要碰到那一列，整句 UPDATE 都會失敗。
+
+    ★ 不自己改店家的資料。印出來的那一行說得出是哪張表、幾筆，修好之後下一次
+      開機就會加上。
+    """
+    cur.execute(
+        "SELECT obj_description(c.oid, 'pg_constraint') "
+        "FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+        "WHERE t.relnamespace = current_schema()::regnamespace "
+        "AND t.relname = %s AND c.conname = %s",
+        (table, name),
+    )
+    row = cur.fetchone()
+    if row is not None and row[0] == check:
+        return
+    cur.execute(sql.SQL("SELECT count(*) FROM {} WHERE NOT ({})").format(
+        sql.Identifier(table), sql.SQL(check)))
+    bad = cur.fetchone()[0]
+    if bad:
+        print(
+            f"[warn] 店家 {tenancy.current().id} 的 {table} 有 {bad} 筆不符合 {name}（{check}），"
+            f"約束先不加。修正那幾筆之後重新部署就會加上。",
+            flush=True,
+        )
+        return
+    _set_check(cur, table, name, check)
+
+
 def ensure_ready(conn) -> None:
     """目前這家店在這個行程裡還沒建過表的話，建一次並 commit。之後只看旗標。
 
@@ -172,6 +205,7 @@ def ensure_schema(cur) -> None:
 
     _ensure_settings(cur)
     _ensure_functions(cur)
+    _ensure_mail_usage(cur)
     _ensure_notification_template(cur)
     default_templates.ensure(cur)
     # roles 要在 users 之前——users.role 有外鍵指過來。
@@ -591,9 +625,39 @@ def _ensure_functions(cur) -> None:
              'negative 預設全開、只有被關掉的時段不開'),
             ('conflict_room',   'on',  '包廂卡場（軟擋：管理員看得到撞到什麼，仍可自行處理）'),
             ('conflict_gm',     'on',  '主持人卡場（硬擋）'),
-            ('conflict_script', 'off', '同一齣劇本卡場（硬擋）。★ 尚未實作，值固定 off')
+            ('conflict_script', 'off', '同一齣劇本卡場（硬擋）。★ 尚未實作，值固定 off'),
+            ('player_max_open',     '3',
+             '同一位玩家最多同時有幾筆還沒開演的預約。店家人員與後台代訂不受限'),
+            ('player_max_per_hour', '5',
+             '同一位玩家一小時內最多建立幾筆預約。店家人員與後台代訂不受限'),
+            ('booking_max_days',    '90',
+             '玩家最遠可以訂到幾天後。店家人員與後台代訂不受限'),
+            ('mail_max_per_day',    '100',
+             '這家店一天最多寄幾封通知信（寄給三個人算三封），超過的當天不寄')
         ON CONFLICT (key) DO NOTHING
         """
+    )
+
+
+def _ensure_mail_usage(cur) -> None:
+    """這家店今天寄了幾封通知信（上限是 functions 的 mail_max_per_day）。
+
+    記在資料庫而不是記憶體：服務重開、或換一個 worker 處理，都要看得到同一個
+    數字。整張表永遠只有一列，換日時那一列從頭算起，不會愈長愈大。
+    """
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS mail_usage (
+            only_row BOOLEAN PRIMARY KEY DEFAULT true CHECK (only_row),
+            -- 台北時間的日期
+            day  DATE NOT NULL,
+            sent INTEGER NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        "INSERT INTO mail_usage (day, sent) "
+        "VALUES ((NOW() AT TIME ZONE 'Asia/Taipei')::date, 0) ON CONFLICT DO NOTHING"
     )
 
 
@@ -782,6 +846,15 @@ def _ensure_users(cur) -> None:
     # ★ 先查再加，理由見 _ensure_sessions 的 google_sub。
     if "google_sub" not in _existing_columns(cur, "users"):
         cur.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+
+    # 稱呼與聯絡方式的長度上限。這三欄會進通知信、使用者清單與操作紀錄。這裡只擋
+    # 離譜的長度，不管格式（理由見上面 CREATE TABLE 的說明）；玩家自己填的另外有
+    # 比較嚴的規則，見 auth_utils/contact.py。
+    _set_check_when_clean(
+        cur, "users", "users_contact_length",
+        "char_length(coalesce(name, '')) <= 100 AND char_length(coalesce(line_id, '')) <= 100 "
+        "AND char_length(coalesce(phone, '')) <= 100",
+    )
 
     # ── role 從 CHECK 換成外鍵（2026-09-01）────────────────────
     #
@@ -1567,3 +1640,9 @@ def _ensure_booking_record(cur) -> None:
             "ALTER TABLE booking_record ADD CONSTRAINT booking_record_day_type_check "
             "CHECK (day_type IN ('weekday', 'holiday'))"
         )
+
+    # 開場時間只能是整分：畫面、信件與排期都只講到分，資料庫裡的時間也要是同一個
+    # 精度，比對才會一致。app.py 收參數時會先擋、給一句看得懂的訊息；這裡是最後一道，
+    # 任何一條寫入的路都一樣。
+    _set_check_when_clean(cur, "booking_record", "booking_record_whole_minute",
+                          "EXTRACT(SECOND FROM session_time) = 0")

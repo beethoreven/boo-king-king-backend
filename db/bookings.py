@@ -613,6 +613,59 @@ def find_conflicts(cur, booking_id: int) -> dict:
     }
 
 
+def _lock_player(cur, player_id: int) -> None:
+    """鎖住這位玩家的「訂場」這件事，直到交易結束。
+
+    冪等鍵與每人上限都是「先查再寫」：同一個人同時送出好幾個請求時，沒有這把鎖，
+    每一個都會查到「還沒超過」然後一起寫進去。只鎖同一個人，不影響別人搶位。
+
+    ★ 一定是 create_booking 拿的第一把鎖（在時段與主持人的鎖之前），所有訂場的
+      交易照同一個順序拿，才不會互相等成死結。
+    """
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"player|{player_id}",))
+
+
+def _check_player_limits(cur, player_id: int, mmg_id: int, session_date, session_time) -> None:
+    """玩家自己訂場時的三道上限，超過就拋 BookingError。呼叫端要先拿 _lock_player。
+
+    數字在 functions 表，每家店可以不同（見 db/functions.py 的 NUMBERS）。名額有限，
+    同一個人佔住太多，別人就訂不到；一般人同時也只會有一兩場在等。
+    """
+    cur.execute(
+        """
+        SELECT count(*) FILTER (
+                   WHERE status NOT IN ('cancelled', 'ended')
+                     AND session_date + session_time > (NOW() AT TIME ZONE 'Asia/Taipei')),
+               count(*) FILTER (WHERE created_at > NOW() - interval '1 hour'),
+               count(*) FILTER (
+                   WHERE status <> 'cancelled' AND mmg_id = %(mmg)s
+                     AND session_date = %(d)s AND session_time = %(t)s)
+          FROM booking_record
+         WHERE player_id = %(player)s
+        """,
+        {"player": player_id, "mmg": mmg_id, "d": session_date, "t": session_time},
+    )
+    upcoming, last_hour, same_slot = cur.fetchone()
+    if same_slot:
+        raise BookingError("你已經預約過這個時段了，可以在「我預訂的場次」查看。")
+    if upcoming >= functions.number(cur, "player_max_open"):
+        raise BookingError(
+            f"你還有 {upcoming} 筆還沒開演的預約，已經到上限了。要再預約請直接聯絡店家。"
+        )
+    if last_hour >= functions.number(cur, "player_max_per_hour"):
+        raise BookingError("你剛剛已經預約很多次了，請過一個小時再試，或直接聯絡店家。")
+
+
+def _find_by_request(cur, request_id: str, player_id: int) -> int | None:
+    """這個冪等鍵先前成立的那一筆。只認同一位玩家自己的。"""
+    cur.execute(
+        "SELECT id FROM booking_record WHERE request_id = %s AND player_id = %s",
+        (request_id, player_id),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 def _validate_gm_choice(cur, mmg_id: int, gm_user_ids: list[int | None]) -> None:
     """確認玩家挑的主持人真的會帶這個角色。
 
@@ -670,11 +723,17 @@ def create_booking(
     request_id: str | None = None,
     detailed_conflict: bool = False,
     allow_closed_slot: bool = False,
+    player_limits: bool = True,
     day_type: str | None = None,
 ) -> BookingResult:
     """建立一筆預約，回傳它的順位。
 
     gm_user_ids 是四個位置的主持人 user id，沒有的角色放 None。
+
+    player_limits：要不要套用給玩家的上限（每人幾筆、一小時幾筆、同時段一筆、最遠
+    幾天）。★ 預設要，新的呼叫點忘了給也是有擋的。只有店家自己在操作的路關掉它：
+    後台代訂、LINE 訂場（場次都掛在下指令的店家人員名下）、店家人員用網站訂場。
+    看的是「誰在操作」，不是 player_id 是誰——後台代訂時 player_id 是一般玩家。
 
     day_type 不給就依日期推（週六日＝假日場）。玩家那條路一律不給；只有
     場次管理新增時，管理員可能當場就指定（例如國定假日的週三）。
@@ -696,6 +755,22 @@ def create_booking(
     """
     request_id = request_id or str(uuid.uuid4())
     gm_ids = [i for i in gm_user_ids if i is not None]
+
+    # ★ 冪等鍵最先查，在任何一道檢查之前。同一次意圖的重試要回報原本那一筆——玩家
+    #   只按了一次，中間是網路出問題，不該讓他以為沒成立而再按一次。排在後面的話，
+    #   重試會被「你已經預約過這個時段了」「這個時段已經過了」擋掉，而那一筆明明
+    #   已經成立。
+    _lock_player(cur, player_id)
+    booking_id = _find_by_request(cur, request_id, player_id)
+    if booking_id is not None:
+        cur.execute(
+            "SELECT m.waitlist_limit FROM booking_record b JOIN mmg m ON m.id = b.mmg_id "
+            "WHERE b.id = %s",
+            (booking_id,),
+        )
+        capacity = effective_capacity(cur, cur.fetchone()[0])
+        return BookingResult(id=booking_id, position=get_position(cur, booking_id),
+                             already_existed=True, capacity=capacity)
 
     # ★ 排期檢查放在最前面，而且一定要在後端做。
     #
@@ -740,8 +815,17 @@ def create_booking(
                                reason=REASON_STORE_BUSY)
         if datetime.combine(session_date, session_time) <= now:
             raise BookingError("這個時段已經過了，請重新選擇", reason=REASON_NOT_OPEN)
-        if not schedule.is_open(cur, mmg_id, session_date, session_time):
+        if player_limits and session_date > schedule.last_bookable_day(cur, now):
+            raise BookingError(
+                f"最遠只能預約 {functions.booking_max_days(cur)} 天內的場次，請選擇其他日期。",
+                reason=REASON_NOT_OPEN,
+            )
+        if not schedule.is_open(cur, mmg_id, session_date, session_time,
+                                limit_days=player_limits):
             raise BookingError("此時間未開放", reason=REASON_NOT_OPEN)
+
+    if player_limits:
+        _check_player_limits(cur, player_id, mmg_id, session_date, session_time)
 
     # ★ single 模式：主持人不是呼叫端挑的。店裡只有一位主持人（functions 表
     #   的 gm_mode = single），所以這裡直接把有名字的角色全部填成他，並且
@@ -862,76 +946,48 @@ def create_booking(
         cur, pending=pending_gm_count(gm_user_ids, gm_confirmed,
                                       mode=functions.gm_mode(cur))
     )
-    # ── 先查再寫（2026-09-14 改）──────────────────────────────────
+    # ── 先查再寫 ──────────────────────────────────────────────────
     #
-    # 原本的順序是「先 INSERT、再檢查容量、滿了才拋錯」，把退掉那一筆交給
-    # 呼叫端（網頁與管理員兩條路都有 conn.rollback()）。那是一個**隱性約定**：
-    # 每個新的呼叫點都得記得失敗要退。LINE bot 那一條沒記得，結果回覆說
-    # 「已經有場次了」，資料庫卻多了一筆。
-    #
-    # 要不要拒絕，在寫入之前就已經算得出來——current 是上面數的，而且在
-    # _lock_slot 裡。INSERT 原本擺在前面，唯一的理由是讓「同一次意圖的重試」
-    # 先被攔下來；那件事用 request_id 先查一樣做得到。所以改成：
-    #
-    #     先查是不是重試 → 是新的才看容量 → 沒滿才寫
-    #
-    # 對原本兩個呼叫點，**最後的資料庫結果完全相同**，差別只在「滿了的時候
-    # 根本不寫」——它們的 rollback 從此沒有東西可退，但留著無害。
-    cur.execute("SELECT id FROM booking_record WHERE request_id = %s", (request_id,))
-    existing = cur.fetchone()
-
-    if existing is not None:
-        # 同一次意圖的重試。回報成功並附上原本那筆，不是失敗：玩家只按了一次，
-        # 中間是網路出問題，不該讓他以為預約沒成立而再按一次。
-        #
-        # ★ 刻意**不看容量**：一個已經成立的預約即使現在時段滿了，重試時仍該
-        #   回報它原本的狀態，而不是因為「滿了」被拒絕。（原本 INSERT 擺在
-        #   容量檢查前面就是為了這一點，現在由這個分支保證。）
-        booking_id = existing[0]
-        already_existed = True
-    else:
-        if current >= capacity:
-            # ★ 容量 1 的時段沒有「排隊」這回事，訊息要跟著換。
-            #   原本一律講「已額滿（最多 N 組）」：對容量 1 的店家，那是把一個
-            #   內部欄位的值講給玩家聽，而且「已額滿」暗示有人在排、等別人取消
-            #   就有機會——但這種店沒有候補制度，那個時段就是被訂走了，等下去
-            #   沒有意義。前端的 slotMessage 用同一條規則（看 slot.capacity）。
-            # 容量擋下的一定是「同一齣戲、同一個開始時間」（衝突檢查已經把
-            # 這種情況排除在外了），所以原因固定是 same_time。
-            if capacity == 1:
-                raise BookingError("這個時段已經被預約了，請改選其他時間",
-                                   reason=REASON_SAME_TIME)
-            raise BookingError(
-                f"《{mms_name}》{session_date} {session_time} 已額滿"
-                f"（最多 {capacity} 組）",
-                reason=REASON_SAME_TIME,
-            )
-        cur.execute(
-            """
-            INSERT INTO booking_record
-                (mmg_id, player_id, session_date, session_time, day_type, status,
-                 gm1_user_id, gm1_confirmed, gm2_user_id, gm2_confirmed,
-                 gm3_user_id, gm3_confirmed, gm4_user_id, gm4_confirmed, request_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (request_id) DO NOTHING
-            RETURNING id
-            """,
-            (mmg_id, player_id, session_date, session_time, day_type, status,
-             gm_user_ids[0], gm_confirmed[0], gm_user_ids[1], gm_confirmed[1],
-             gm_user_ids[2], gm_confirmed[2], gm_user_ids[3], gm_confirmed[3],
-             request_id),
+    # ★ 要不要拒絕，在寫入之前就已經算得出來（current 是上面數的，而且在 _lock_slot
+    #   裡），所以滿了的時候根本不寫。先寫、滿了才拋錯的話，每個呼叫點都得記得失敗
+    #   要 rollback，漏掉的那一個就會回覆「已經有場次了」、資料庫卻多了一筆。
+    if current >= capacity:
+        # ★ 容量 1 的時段沒有「排隊」這回事，訊息要跟著換。
+        #   原本一律講「已額滿（最多 N 組）」：對容量 1 的店家，那是把一個
+        #   內部欄位的值講給玩家聽，而且「已額滿」暗示有人在排、等別人取消
+        #   就有機會——但這種店沒有候補制度，那個時段就是被訂走了，等下去
+        #   沒有意義。前端的 slotMessage 用同一條規則（看 slot.capacity）。
+        # 容量擋下的一定是「同一齣戲、同一個開始時間」（衝突檢查已經把
+        # 這種情況排除在外了），所以原因固定是 same_time。
+        if capacity == 1:
+            raise BookingError("這個時段已經被預約了，請改選其他時間",
+                               reason=REASON_SAME_TIME)
+        raise BookingError(
+            f"《{mms_name}》{session_date} {session_time:%H:%M} 已額滿"
+            f"（最多 {capacity} 組）",
+            reason=REASON_SAME_TIME,
         )
-        row = cur.fetchone()
-        if row is None:
-            # 保險：同一個 request_id 在上面那句 SELECT 與這句 INSERT 之間被別的
-            # 交易寫進去了。同一時段有 _lock_slot 序列化，照理不會發生——但
-            # 真的發生時要照樣回報成功（它就是一次重試），不是撞 UNIQUE 炸掉。
-            cur.execute("SELECT id FROM booking_record WHERE request_id = %s", (request_id,))
-            booking_id = cur.fetchone()[0]
-            already_existed = True
-        else:
-            booking_id = row[0]
-            already_existed = False
+    cur.execute(
+        """
+        INSERT INTO booking_record
+            (mmg_id, player_id, session_date, session_time, day_type, status,
+             gm1_user_id, gm1_confirmed, gm2_user_id, gm2_confirmed,
+             gm3_user_id, gm3_confirmed, gm4_user_id, gm4_confirmed, request_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (request_id) DO NOTHING
+        RETURNING id
+        """,
+        (mmg_id, player_id, session_date, session_time, day_type, status,
+         gm_user_ids[0], gm_confirmed[0], gm_user_ids[1], gm_confirmed[1],
+         gm_user_ids[2], gm_confirmed[2], gm_user_ids[3], gm_confirmed[3],
+         request_id),
+    )
+    row = cur.fetchone()
+    if row is None:
+        # 這個冪等鍵已經有人用了，而且不是這位玩家（他自己的在最前面就查到了，同一個人
+        # 又有 _lock_player 排隊）。不能把那一筆回給他，請他重新產生一個。
+        raise BookingError("這次的預約編號不能用，請重新整理頁面再試一次")
+    booking_id = row[0]
 
     position = get_position(cur, booking_id)
     # 任何預約寫入都清空 /slot 的快取。理由與粗粒度的取捨見 db/slot_cache.py：
@@ -942,7 +998,7 @@ def create_booking(
     #   呼叫路徑自動被涵蓋。代價是清空到 commit 之間有一個很短的窗口，
     #   由 slot_cache 的 TTL 收尾。
     slot_cache.clear()
-    return BookingResult(id=booking_id, position=position, already_existed=already_existed,
+    return BookingResult(id=booking_id, position=position, already_existed=False,
                          capacity=capacity)
 
 
@@ -1309,7 +1365,46 @@ def player_month_days(cur, player_id: int, year: int, month: int) -> dict[str, l
     return days
 
 
-def record_deposit(cur, booking_id: int, amount: int) -> dict:
+def _why_not_auto_book(cur, booking_id: int) -> str | None:
+    """訂金收足、正要自動成立的這一筆，有沒有撞到已經成立的場次。
+
+    沒撞到回 None；撞到回一句給管理員看的話。建立預約時查過一次，但那是當下：等訂金
+    的這段時間，同一間包廂、同一位主持人可能已經有別場成立了。
+
+    ★ 先拿時段與主持人的鎖再查，跟 create_booking 用的是同一組，查完到寫入之間才
+      不會有人插隊。
+    """
+    cur.execute(
+        "SELECT mmg_id, session_date, session_time, gm1_user_id, gm2_user_id, gm3_user_id, "
+        "gm4_user_id FROM booking_record WHERE id = %s",
+        (booking_id,),
+    )
+    mmg_id, d, t, *gms = cur.fetchone()
+    _lock_slot(cur, mmg_id, d, t)
+    single = functions.gm_mode(cur) == "single"
+    _lock_gms(cur, [functions.SINGLE_GM_USER_ID] if single else [g for g in gms if g])
+
+    cur.execute(
+        "SELECT u.name FROM booking_record b JOIN users u ON u.id = b.player_id "
+        "WHERE b.mmg_id = %s AND b.session_date = %s AND b.session_time = %s "
+        "  AND b.status = 'booked' AND b.id <> %s LIMIT 1",
+        (mmg_id, d, t, booking_id),
+    )
+    row = cur.fetchone()
+    if row is not None:
+        return f"這個時段已經有成立的預約（{row[0] or '沒有留名字'}）"
+    found = find_conflicts(cur, booking_id)
+    if found["gms"]:
+        c = found["gms"][0]
+        return (f"{c['gm_name']}在 {c['session_date']} {c['session_time']} "
+                f"已經有《{c['mmg_name']}》")
+    if found["room"]:
+        c = found["room"][0]
+        return f"包廂在 {c['session_date']} {c['session_time']} 已經排了《{c['mmg_name']}》"
+    return None
+
+
+def record_deposit(cur, booking_id: int, amount: int, *, notices: list | None = None) -> dict:
     """記錄實際收到的訂金金額。
 
     通知玩家繳訂金、確認款項是否已到帳，是管理員在系統外做的事；這裡
@@ -1320,6 +1415,11 @@ def record_deposit(cur, booking_id: int, amount: int) -> dict:
         → 這句 UPDATE 一併把 status 轉成 'booked'
 
     應收訂金依這一筆的場次類型取劇本的平日或假日訂金（DUE_SQL）。
+
+    ★ 收足了、但這時候已經撞到別的成立場次（_why_not_auto_book）：**錢照記，狀態
+      不自動往前**，原因放進 notices 讓畫面講出來。錢是店家真的收到的，不能因為撞期
+      就記不進去；要不要讓它成立是人的判斷——管理員自己把狀態改成已成立時，畫面會
+      先列出撞到什麼再問一次。
 
     只在 gm_reviewed 這個狀態才會自動轉——主持人都還沒審過的場次，
     就算訂金收滿了也不該直接跳過審核變成成立。
@@ -1369,12 +1469,21 @@ def record_deposit(cur, booking_id: int, amount: int) -> dict:
             f"請先到劇本管理補上（不收訂金請填 0）"
         )
 
+    blocked = None
+    if status == "gm_reviewed" and amount >= due:
+        blocked = _why_not_auto_book(cur, booking_id)
+        if blocked and notices is not None:
+            notices.append(
+                f"訂金已經記下，但{blocked}，所以這一筆沒有自動成立。"
+                f"處理好之後，請把狀態改成「{TAB_LABEL['booked']}」。"
+            )
+
     cur.execute(
         f"""
         UPDATE booking_record b
            SET deposit = %s,
                status = CASE
-                          WHEN b.status = 'gm_reviewed'
+                          WHEN b.status = 'gm_reviewed' AND %s
                                AND %s >= (SELECT {DUE_SQL} FROM mmg m WHERE m.id = b.mmg_id)
                           THEN 'booked'
                           ELSE b.status
@@ -1382,7 +1491,7 @@ def record_deposit(cur, booking_id: int, amount: int) -> dict:
          WHERE b.id = %s AND b.status <> 'cancelled'
         RETURNING id
         """,
-        (amount, amount, booking_id),
+        (amount, blocked is None, amount, booking_id),
     )
     if cur.fetchone() is None:
         # ★ 走不到：上面那句 SELECT ... FOR UPDATE 已經確認這一列存在、不是

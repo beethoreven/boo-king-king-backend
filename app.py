@@ -13,6 +13,7 @@ from __future__ import annotations
 import hmac
 import os
 import re
+import uuid
 from datetime import date, time
 from functools import wraps
 
@@ -1081,22 +1082,33 @@ def get_mmg(mmg_id: int):
 
 # ── 預約 ────────────────────────────────────────────────────────
 
+_TIME_SHAPE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])(:00)?")
+
+
+def _parse_time(raw: str) -> time:
+    """HH:MM（也收 HH:MM:00）→ time，其他一律 BookingError。
+
+    ★ 不用 time.fromisoformat：它還收秒、小數秒與時區。場次時間是「幾點幾分」的約定，
+      畫面、排期、容量都只看到分，進來的值就要是同一個精度。資料表也有同一條約束
+      （db/schema.py 的 booking_record_whole_minute）。
+    """
+    m = _TIME_SHAPE.fullmatch(raw)
+    if not m:
+        raise BookingError(f"時間格式錯誤：{raw[:20]}（需要 HH:MM）")
+    return time(int(m.group(1)), int(m.group(2)))
+
+
 def _parse_slot(source) -> tuple:
     """從 request 參數取出 (date, time)，格式錯誤丟 BookingError。"""
-    raw_date = (source.get("session_date") or "").strip()
-    raw_time = (source.get("session_time") or "").strip()
-    if not raw_date or not raw_time:
+    raw_date, raw_time = source.get("session_date"), source.get("session_time")
+    if not isinstance(raw_date, str) or not isinstance(raw_time, str) \
+            or not raw_date.strip() or not raw_time.strip():
         raise BookingError("需要 session_date 與 session_time")
     try:
-        d = date.fromisoformat(raw_date)
+        d = date.fromisoformat(raw_date.strip())
     except ValueError:
-        raise BookingError(f"日期格式錯誤：{raw_date}（需要 YYYY-MM-DD）") from None
-    try:
-        # 允許 HH:MM 與 HH:MM:SS 兩種寫法
-        t = time.fromisoformat(raw_time if len(raw_time) > 5 else raw_time + ":00")
-    except ValueError:
-        raise BookingError(f"時間格式錯誤：{raw_time}（需要 HH:MM）") from None
-    return d, t
+        raise BookingError(f"日期格式錯誤：{raw_date[:20]}（需要 YYYY-MM-DD）") from None
+    return d, _parse_time(raw_time.strip())
 
 
 @app.get("/api/mmg/<int:mmg_id>/availability")
@@ -1126,7 +1138,7 @@ def get_availability(mmg_id: int):
         with conn.cursor() as cur:
             if mmg_db.get(cur, mmg_id) is None:
                 return jsonify({"error": "找不到這個劇本"}), 404
-            days, configured = schedule.calendar(cur, mmg_id, start, end)
+            days, configured, last_day = schedule.calendar(cur, mmg_id, start, end)
     return jsonify({
         "mmg_id": mmg_id,
         "from": start.isoformat(),
@@ -1136,6 +1148,8 @@ def get_availability(mmg_id: int):
         # 前端要據此決定顯示「店家尚未開放此劇本的預約時段」還是放行——
         # 沒設定過的劇本不該因為這個功能上線就整個訂不了。
         "configured": configured,
+        # 玩家最遠可以訂到哪一天（含）。超過的日子不會出現在 days 裡，給畫面說明用。
+        "last_date": last_day.isoformat() if last_day else None,
     })
 
 
@@ -1319,9 +1333,10 @@ def create_booking_route():
     """
     body = request.get_json(silent=True) or {}
 
-    request_id = (body.get("request_id") or "").strip()
-    if not request_id:
-        return bad_request("缺少 request_id（冪等鍵），請由前端產生一組 UUID")
+    try:
+        request_id = str(uuid.UUID(body.get("request_id") or ""))
+    except (ValueError, AttributeError, TypeError):
+        return bad_request("缺少 request_id（冪等鍵）或格式不對，請由前端產生一組 UUID")
 
     mmg_id = body.get("mmg_id")
     if not isinstance(mmg_id, int):
@@ -1383,6 +1398,8 @@ def create_booking_route():
                     session_date=d, session_time=t,
                     gm_user_ids=gm_user_ids,
                     request_id=request_id,
+                    # 店家人員用網站訂場也不受限（同 LINE 與後台代訂）。
+                    player_limits=g.user["role"] > 2,
                 )
             except BookingError as exc:
                 conn.rollback()
@@ -1563,12 +1580,7 @@ def _parse_filters(args) -> dict:
 
     raw_time = (args.get("session_time") or "").strip()
     if raw_time:
-        try:
-            f["session_time"] = time.fromisoformat(
-                raw_time if len(raw_time) > 5 else raw_time + ":00"
-            )
-        except ValueError:
-            raise BookingError(f"時間格式錯誤：{raw_time}（需要 HH:MM）") from None
+        f["session_time"] = _parse_time(raw_time)
 
     if f.get("status") and f["status"] not in bookings_db.CONFIRMED_TAB_STATUSES:
         raise BookingError(f"未知的狀態篩選值「{f['status']}」")
@@ -2536,6 +2548,19 @@ def admin_user_future_bookings(user_id: int):
             return jsonify(bookings_admin.future_bookings(cur, user_id=user_id))
 
 
+@app.post("/api/admin/users/<int:user_id>/cancel-bookings")
+@require_role(1, action="booking.cancel_all")
+@_admin_write
+def admin_cancel_user_bookings(cur, _body, user_id: int):
+    """一次取消這個人預訂的、還沒開演的所有場次（他主持的不動）。"""
+    if users_admin.get(cur, user_id) is None:
+        raise BookingError(f"使用者 id={user_id} 不存在")
+    cancelled = bookings_admin.cancel_future_of_player(cur, user_id)
+    if cancelled:
+        _audit(cur, "booking.cancel_all", user_id)
+    return jsonify({"cancelled": cancelled})
+
+
 @app.get("/api/admin/mmg/<int:mmg_id>/future-bookings")
 @require_role(1, action="mmg.view")
 def admin_mmg_future_bookings(mmg_id: int):
@@ -2650,7 +2675,8 @@ def admin_create_booking(cur, body):
     底下的 create/update 都以物件比對，不處理字串。"""
     d, t = _parse_slot(body)
     body = {**body, "session_date": d, "session_time": t}
-    new_id = bookings_admin.create(cur, body)
+    notices: list[str] = []
+    new_id = bookings_admin.create(cur, body, notices=notices)
     created = bookings_db.get_booking(cur, new_id)
     g.outbox = notify_events.on_booking_change(cur, None, created, actor_id=g.user["id"])
     # 忙碌日被排進場次：⑧寄所有管理員、⑨寄被指定的主持人。這一支自己會問
@@ -2658,7 +2684,7 @@ def admin_create_booking(cur, body):
     g.outbox += notify_events.on_busy_day_booking(
         cur, None, created, actor_id=g.user["id"]) or []
     _audit(cur, "booking.create", new_id)
-    return jsonify(created), 201
+    return jsonify({**created, "notices": notices}), 201
 
 
 @app.put("/api/admin/bookings/<int:booking_id>")
@@ -2674,7 +2700,8 @@ def admin_update_booking(cur, body, booking_id: int):
         except BookingError:
             raise
     before = bookings_db.get_booking(cur, booking_id)
-    changed = bookings_admin.update(cur, booking_id, data)
+    notices: list[str] = []
+    changed = bookings_admin.update(cur, booking_id, data, notices=notices)
     after = bookings_db.get_booking(cur, booking_id)
     # 後台可以直接把狀態改成 gm_reviewed 或 booked，也可以補指派主持人——
     # 前後比對讓這三種都跟正常流程走同一條通知規則（見 notify_events）。
@@ -2685,7 +2712,7 @@ def admin_update_booking(cur, body, booking_id: int):
         cur, before, after, actor_id=g.user["id"]) or []
     for action in audit.booking_changes(before, after, changed=changed):
         _audit(cur, action, booking_id)
-    return jsonify({"changed": changed, "item": after})
+    return jsonify({"changed": changed, "item": after, "notices": notices})
 
 
 if __name__ == "__main__":

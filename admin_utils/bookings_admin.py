@@ -162,8 +162,8 @@ def overview(cur) -> dict:
     return {tab: list_tab(cur, tab) for tab in reachable_tabs(cur)}
 
 
-def create(cur, data: dict) -> int:
-    """管理員手動建立一筆場次（電話預約之類的）。回傳新的 id。
+def create(cur, data: dict, *, notices: list | None = None) -> int:
+    """管理員手動建立一筆場次（電話預約之類的）。回傳新的 id。notices 見 update。
 
     刻意走 create_booking() 而不是自己 INSERT：那支帶著 advisory lock、
     容量檢查與撞期檢查。繞過去等於讓管理員這條路做得出玩家那條路會被
@@ -198,18 +198,24 @@ def create(cur, data: dict) -> int:
         # 場次管理新增不受排期限制：可以補登過去的場次、開不在常態內的場。
         # 只放掉排期這一道，容量與撞期照樣擋（見上方 docstring 的理由）。
         allow_closed_slot=True,
+        # 每人上限是給玩家自己訂場用的；店家替客人訂，訂幾筆由店家決定。
+        player_limits=False,
         # 管理員可能當場就指定場次類型（國定假日的週三）。沒指定就依日期推。
         # 在建立時就寫對，而不是先寫預設值、再靠下面的 update() 改——
         # 應收訂金的檢查在建立那一刻就要看對的類型。
         day_type=data.get("day_type") or None,
     )
     # 狀態預設是 gm_confirm；管理員若指定了別的（或勾了確認），補一次更新。
-    update(cur, result.id, data, creating=True)
+    update(cur, result.id, data, creating=True, notices=notices)
     return result.id
 
 
-def update(cur, booking_id: int, data: dict, *, creating: bool = False) -> bool:
+def update(cur, booking_id: int, data: dict, *, creating: bool = False,
+           notices: list | None = None) -> bool:
     """編輯一筆場次。回傳是否真的改到任何欄位。
+
+    notices：有給的話，「存好了，但有一件事要讓管理員知道」的話會加進去（目前是訂金
+    收足卻因為撞期沒有自動成立，見 record_deposit）。
 
     可編輯：劇本、預訂者、日期、時間、場次類型、狀態、訂金、備註，以及
     各角色的主持人與「是否已確認」。
@@ -405,7 +411,7 @@ def update(cur, booking_id: int, data: dict, *, creating: bool = False) -> bool:
         and new["status"] == current["status"]
         and new["deposit"] != current["deposit"]
     ):
-        record_deposit(cur, booking_id, new["deposit"])
+        record_deposit(cur, booking_id, new["deposit"], notices=notices)
 
     # ★ 這條路沒有走 db/bookings.py 的寫入函式（它自己下 UPDATE），所以
     #   /slot 的快取失效不會自動涵蓋到它——2026-09-13 補上。改日期、時間、
@@ -471,6 +477,27 @@ def revive_preview(cur, booking_id: int) -> dict:
                 "player_name": name,
             })
     return {"position": position, "moved": moved, "booked": booked}
+
+
+def cancel_future_of_player(cur, user_id: int) -> int:
+    """取消這個人預訂的、還沒開演的所有場次，回傳取消了幾筆。
+
+    只動他**預訂**的，不動他主持的：主持的那些要改派別人，不是取消（別的客人已經
+    訂好了）。範圍跟 future_bookings 的 as_player 是同一個條件——畫面先列給管理員看，
+    按下去取消的就是那幾筆。
+    """
+    cur.execute(
+        """
+        UPDATE booking_record
+           SET status = 'cancelled'
+         WHERE player_id = %s
+           AND status NOT IN ('cancelled', 'ended')
+           AND (session_date + session_time) >= (NOW() AT TIME ZONE 'Asia/Taipei')
+        """,
+        (user_id,),
+    )
+    slot_cache.clear()
+    return cur.rowcount
 
 
 def future_bookings(cur, *, mmg_id: int | None = None, user_id: int | None = None) -> dict:

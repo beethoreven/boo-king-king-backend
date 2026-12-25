@@ -28,10 +28,11 @@
 from __future__ import annotations
 
 import os
+import re
 
 import tenancy
 
-# 這家店的功能設定活多久。10 分鐘，理由同 db/roles.py：這張表六列、
+# 這家店的功能設定活多久。10 分鐘，理由同 db/roles.py：這張表十列、
 # 幾乎不會變，而它被每一次預約寫入讀到。
 _CACHE_TTL_SECONDS = float(os.environ.get("FUNCTION_CACHE_TTL_SECONDS", "600"))
 
@@ -61,6 +62,22 @@ ALLOWED = {
     "conflict_script": ("on", "off"),
 }
 
+# 數字型的鍵：值是整數，(最小, 最大)。跟上面一樣，超出範圍就是設定打錯了。
+#
+# ★ 沒有「0 = 不限制」這種寫法。要放寬就填大一點的數字：0 看起來像「關掉這項
+#   限制」，也像「一筆都不能訂」，兩種解讀的後果相反。
+NUMBERS = {
+    # 同一位玩家最多同時有幾筆還沒開演的預約（取消與結束的不算）。
+    "player_max_open": (1, 1000),
+    # 同一位玩家一小時內最多建立幾筆（含已取消的）。
+    "player_max_per_hour": (1, 1000),
+    # 玩家最遠可以訂到幾天後。日曆跟訂場用同一個數字（見 db/schedule.py）。
+    "booking_max_days": (1, 3650),
+    # 這家店一天最多寄幾封通知信（一封信寄給三個人算三封）。所有店共用同一個寄信
+    # 帳號的額度，一家店用完不該影響別家（見 notifications.py）。
+    "mail_max_per_day": (1, 100000),
+}
+
 # single 模式下那位唯一的主持人。寫死 users.id = 1——一人店的第一個帳號
 # 就是店主本人。
 #
@@ -86,6 +103,15 @@ def _load(cur) -> dict[str, str]:
             raise FunctionError(
                 f"functions.{key} 的值是「{got[key]}」，只能是 {'、'.join(allowed)}"
             )
+    for key, (low, high) in NUMBERS.items():
+        raw = got.get(key)
+        if raw is None:
+            raise FunctionError(
+                f"functions 表缺少「{key}」。ensure_schema 會補上預設值，"
+                f"出現這個錯誤代表那一列被刪掉了。"
+            )
+        if not re.fullmatch(r"[0-9]{1,6}", raw.strip()) or not low <= int(raw) <= high:
+            raise FunctionError(f"functions.{key} 的值是「{raw}」，只能是 {low} 到 {high} 的整數")
     return got
 
 
@@ -107,6 +133,13 @@ def get(cur, key: str) -> str:
     if key not in ALLOWED:
         raise FunctionError(f"沒有「{key}」這個功能鍵")
     return all_functions(cur)[key]
+
+
+def number(cur, key: str) -> int:
+    """數字型的鍵（NUMBERS）。"""
+    if key not in NUMBERS:
+        raise FunctionError(f"沒有「{key}」這個數字型的功能鍵")
+    return int(all_functions(cur)[key])
 
 
 def on(cur, key: str) -> bool:
@@ -141,3 +174,7 @@ def gm_conflict_on(cur) -> bool:
 
 def script_conflict_on(cur) -> bool:
     return on(cur, "conflict_script")
+
+
+def booking_max_days(cur) -> int:
+    return number(cur, "booking_max_days")
