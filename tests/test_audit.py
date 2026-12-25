@@ -267,7 +267,7 @@ def test_clearing_someones_abuse_log_is_recorded(client, tokens, urls):
 # ── 權限不足 ───────────────────────────────────────────────────
 
 
-def test_denied_attempts_are_recorded_and_merged(client, urls):
+def test_denied_attempts_are_recorded_and_merged(client, tokens, urls):
     url = urls["shop-a"]
     prober, token = _new_user(urls, "shop-a", "audit-prober@shop.test")
     victim, _ = _new_user(urls, "shop-a", "audit-victim@shop.test")
@@ -279,6 +279,8 @@ def test_denied_attempts_are_recorded_and_merged(client, urls):
     assert client.get("/v/shop-a/api/admin/users", headers=_auth(token)).status_code == 403
     # 網址上的字串不是日期就不記（那是呼叫端自己填的字）。
     assert client.delete("/v/shop-a/api/admin/busy/<script>", headers=_auth(token)).status_code == 403
+    # 同一陣裡第二次以後的次數先記在記憶體，管理員打開紀錄頁時補寫（auth_utils/burst.py）。
+    assert client.get("/v/shop-a/api/admin/audit", headers=_auth(tokens["a_admin"])).status_code == 200
 
     assert _since(url, marker) == [
         ("shop-a", prober, "user.update", str(victim), "denied", 3),   # 三次併成一列

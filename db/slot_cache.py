@@ -94,6 +94,7 @@ import threading
 import time
 
 import tenancy
+from bounded import make_room
 
 # 一筆快取活多久。3 秒是在「省下多少查詢」與「最多錯多久」之間取的：
 #
@@ -111,6 +112,11 @@ import tenancy
 #   錯多久——後者才是上限。3 秒時兩者都無感；拉到 30 秒，店家在櫃檯取消
 #   一筆之後，有一半的讀取會看到半分鐘的舊答案。
 _TTL_SECONDS = float(os.environ.get("SLOT_CACHE_TTL_SECONDS", "3"))
+
+# 每家店最多記幾個時段（見 bounded.py）。日期與時間是請求帶來的，而過期的那幾筆要等
+# 有人訂場才會整份清掉。
+_MAX_ENTRIES = 2_000
+
 
 class _State:
     """一家店的那一份。
@@ -174,8 +180,10 @@ def put(k: tuple[int, str, str], value: dict) -> None:
     if _TTL_SECONDS <= 0:
         return
     state = _state.get()
+    now = time.monotonic()
     with _lock:
-        state.entries[k] = (time.monotonic() + _TTL_SECONDS, dict(value))
+        make_room(state.entries, _MAX_ENTRIES, lambda hit: hit[0] <= now)
+        state.entries[k] = (now + _TTL_SECONDS, dict(value))
 
 
 def clear() -> None:

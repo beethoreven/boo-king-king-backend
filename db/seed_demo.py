@@ -1,8 +1,12 @@
 """
 寫入一組示範資料，用來實際看看目前的 schema 長什麼樣子。
 
-    python3 -m db.seed_demo          # 寫入並顯示
-    python3 -m db.seed_demo --show   # 只顯示，不寫入
+    SEED_DEMO_EMAILS=管理員,主持人一,主持人二 python3 -m db.seed_demo   # 寫入並顯示
+    python3 -m db.seed_demo --show                                     # 只顯示，不寫入
+
+三個 email 由執行的人給，要是真的登得進去的 Google 帳號：第一個會成為管理員。沒給就不
+寫入——填假的地址等於建了一家沒有人能登入的店，而對已經在用的資料庫跑，會把真的管理員
+的 email 蓋掉。
 
 這支跟 verify_schema.py 的 --seed 不同：那邊塞的是拋棄式測試資料（前綴
 boo-king-king-verify，--clean 會清掉），這裡放的是要留著看的示範內容。
@@ -27,10 +31,10 @@ from db.connection import pool  # noqa: E402
 from db.schema import ensure_schema  # noqa: E402
 
 USERS = [
-    # (id, email, name, role)
-    (1, "beethoreven@gmail.com", "阿舍老師", 1),
-    (2, "arthur1.shen.pega@gmail.com", "Arthur", 2),
-    (3, "arthur.shen.netflix@gmail.com", "網飛", 2),
+    # (id, name, role)。email 見 _emails()。
+    (1, "阿舍老師", 1),
+    (2, "Arthur", 2),
+    (3, "網飛", 2),
 ]
 
 # 《竊雲台》有三個主持人角色，沒有第四個。
@@ -53,10 +57,21 @@ def _print_header(title: str) -> None:
     print(f"\n{'=' * 64}\n  {title}\n{'=' * 64}")
 
 
-def seed(cur) -> None:
+def _emails(environ=os.environ) -> list[str]:
+    """SEED_DEMO_EMAILS：逗號分隔，數量跟 USERS 一樣多。不對就說清楚要什麼。"""
+    emails = [e.strip().lower() for e in environ.get("SEED_DEMO_EMAILS", "").split(",") if e.strip()]
+    if len(emails) != len(USERS) or len(set(emails)) != len(emails) or not all("@" in e for e in emails):
+        raise SystemExit(
+            f"請用環境變數 SEED_DEMO_EMAILS 給 {len(USERS)} 個不同的 email（逗號分隔），依序是 "
+            + "、".join(f"{name}（{'管理員' if role == 1 else '主持人'}）" for _i, name, role in USERS)
+        )
+    return emails
+
+
+def seed(cur, emails: list[str]) -> None:
     _print_header("寫入示範資料")
 
-    for uid, email, name, role in USERS:
+    for (uid, name, role), email in zip(USERS, emails):
         cur.execute(
             """
             INSERT INTO users (id, email, name, role, status, line_id, phone)
@@ -180,6 +195,7 @@ def main() -> int:
     parser.add_argument("--show", action="store_true", help="只顯示現況，不寫入")
     args = parser.parse_args()
 
+    emails = None if args.show else _emails()
     # 有好幾家店時要用 TENANT=<店家> 指定（見 tenancy.for_cli）。
     tenant = tenancy.for_cli()
     url = tenant.database_url
@@ -189,7 +205,7 @@ def main() -> int:
         with conn.cursor() as cur:
             ensure_schema(cur)
             if not args.show:
-                seed(cur)
+                seed(cur, emails)
             conn.commit()
             show(cur)
     print()

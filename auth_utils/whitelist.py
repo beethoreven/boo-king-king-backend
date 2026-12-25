@@ -29,7 +29,9 @@ import threading
 import time
 
 import tenancy
+from auth_utils import contact
 from auth_utils.user_status import effective_status_sql
+from bounded import make_room
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ _CACHE_TTL_SECONDS = int(os.environ.get("AUTH_CACHE_TTL_SECONDS", "30"))
 # email -> (到期時間戳, 使用者資料 dict 或 None)，每家店一份
 _cache = tenancy.PerTenant(dict)
 _cache_lock = threading.Lock()
+_MAX_ENTRIES = 5_000
 
 
 def _fetch_user(cur, email: str) -> dict | None:
@@ -118,6 +121,7 @@ def get_user(cur, email: str, *, fresh: bool = False) -> dict | None:
     user = _fetch_user(cur, key)
 
     with _cache_lock:
+        make_room(cache, _MAX_ENTRIES, lambda hit: hit[0] <= now)
         cache[key] = (now + _CACHE_TTL_SECONDS, user)
     return user
 
@@ -265,22 +269,21 @@ def register_self(cur, email: str, data: dict, *, google_sub: str | None = None)
     if not email:
         raise ValueError("缺少 email")
 
+    # 先看填的東西對不對，再碰資料庫：填錯的人看到的是哪一格要改，也不佔用註冊的名額。
+    name, line_id, phone = (contact.text(data, k) for k in contact.CONTACT_FIELDS)
+    missing = [contact.LABELS[k] for k in contact.CONTACT_FIELDS if not contact.text(data, k)]
+    if missing:
+        raise ValueError("以下欄位不能空白：" + "、".join(missing))
+    errors = contact.validate(data)
+    if errors:
+        raise contact.ContactInvalid(errors)
+
     cur.execute("SELECT status FROM users WHERE lower(email) = %s", (email,))
     row = cur.fetchone()
     if row is not None:
         raise ValueError("這個帳號已經註冊過了")
 
     _check_registration_budget(cur)
-
-    name = (data.get("name") or "").strip()
-    line_id = (data.get("line_id") or "").strip()
-    phone = (data.get("phone") or "").strip()
-    missing = [
-        label for label, v in (("稱呼", name), ("LINE ID", line_id), ("電話", phone))
-        if not v
-    ]
-    if missing:
-        raise ValueError("以下欄位不能空白：" + "、".join(missing))
 
     cur.execute(
         "INSERT INTO users (email, name, role, status, line_id, phone, google_sub) "

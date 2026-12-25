@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from auth_utils import guard, sessions, whitelist
+from auth_utils.contact import LABELS
 from auth_utils.user_status import effective_status_sql
 from db import roles
 from db.bookings import BookingError
@@ -26,10 +27,21 @@ EDITABLE = ("email", "name", "role", "status", "line_id", "phone")
 #     deactive  店家的決定。沒有到期這回事。
 #     banned    異常行為。系統判的有到期時間，人工判的沒有（見 update）。
 SELECTABLE_STATUSES = ("active", "deactive", "banned")
+
+# 稱呼、LINE ID、電話最多幾個字，跟資料表的約束同一個數字（db/schema.py 的
+# users_contact_length）。後台不管格式（客人留的可能是市話、分機），只看長度。
+CONTACT_MAX = 100
+
 # ★ 角色名稱不再寫在這裡，改由 db/roles.py 從 roles 表讀（帶快取）。
 #   原本這裡、schema 的 CHECK、seed_demo、前端下拉各有一份，改一個地方要
 #   記得改另外三個，而漏掉的那個不會報錯，只會讓同一個角色在不同畫面上
 #   顯示不一樣的字。
+
+
+def _check_lengths(data: dict) -> None:
+    for key, label in LABELS.items():
+        if len(str(data.get(key) or "").strip()) > CONTACT_MAX:
+            raise BookingError(f"{label}最多 {CONTACT_MAX} 個字")
 
 
 def _row_to_dict(cur, row) -> dict:
@@ -76,6 +88,7 @@ def update(cur, user_id: int, data: dict) -> bool:
     if current is None:
         raise BookingError(f"使用者 id={user_id} 不存在")
 
+    _check_lengths(data)
     email = (data.get("email") or "").strip().lower()
     if not email:
         raise BookingError("email 不能空白")
@@ -196,6 +209,7 @@ def create(cur, data: dict) -> int:
     玩家也可以自己註冊（app.py 的 /auth/register）；這裡給的是店家要先把人加進來、
     或要直接指定角色的情況。
     """
+    _check_lengths(data)
     email = (data.get("email") or "").strip().lower()
     if not email:
         raise BookingError("email 不能空白")

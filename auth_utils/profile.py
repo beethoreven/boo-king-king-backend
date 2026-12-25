@@ -7,38 +7,9 @@
 
 from __future__ import annotations
 
-import re
-
 from auth_utils import whitelist
+from auth_utils.contact import CONTACT_FIELDS, ContactInvalid, text, validate
 from db import slot_cache
-
-# LINE ID 允許英數字與 . - _ ——官方允許的就是這些。只認英數字會把合法的
-# ID 判成錯誤，使用者會卡在一個他改不掉的紅字上。
-LINE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-# 台灣手機：09 開頭、共 10 碼。
-PHONE_RE = re.compile(r"^09\d{8}$")
-
-# 這三個欄位缺任何一個，就算聯絡資料不完整——跟註冊時「缺一不可」同一條
-# 規則。註冊要求三個都填、事後卻可以只留一個，那是兩套標準。
-CONTACT_FIELDS = ("name", "line_id", "phone")
-
-
-def validate_contact(data: dict) -> dict:
-    """檢查格式，回傳 {欄位: 錯誤訊息}。全部合法就是空 dict。
-
-    空字串一律視為「不填」，不是格式錯誤——使用者有權把聯絡資料清空，
-    代價是訂不了場，那是另一層的事。
-    """
-    errors = {}
-    line_id = (data.get("line_id") or "").strip()
-    phone = (data.get("phone") or "").strip()
-
-    if line_id and not LINE_ID_RE.match(line_id):
-        errors["line_id"] = "只能使用英文、數字與 . - _"
-    if phone and not PHONE_RE.match(phone):
-        errors["phone"] = "請輸入 09 開頭的 10 碼手機號碼"
-    return errors
 
 
 def has_complete_contact(user: dict) -> bool:
@@ -66,12 +37,12 @@ def update(cur, user_id: int, data: dict) -> dict:
       是管理員的決定——這三個從這裡碰得到，就等於開了一條讓任何人自己
       升權、或自己解除停權的路。
     """
-    errors = validate_contact(data)
+    errors = validate(data)
     if errors:
-        raise ValueError("格式不正確")
+        raise ContactInvalid(errors)
 
     def clean(key):
-        return (data.get(key) or "").strip() or None
+        return text(data, key) or None
 
     cur.execute(
         "UPDATE users SET name = %s, line_id = %s, phone = %s WHERE id = %s",

@@ -114,8 +114,12 @@ if not 1 <= _MAX_PER_TENANT <= _MAX_CONCURRENT:
         f"DB_MAX_CONCURRENT={_MAX_CONCURRENT} 之間。"
     )
 
-# 等不到名額最多等多久。超過就明確失敗，不要無限期排隊。
-_SLOT_WAIT = 20
+# 等不到名額最多等多久。超過就明確失敗（app.py 回 503），不要無限期排隊：等在這裡的
+# 請求佔著一條執行緒，而一個 worker 只有幾條，每家店都在用。
+#
+# 平常幾乎等不到這裡：一家店同時在處理的請求有上限（app.py 的 _MAX_IN_FLIGHT），
+# 每個請求最多拿一條連線。要等的是背景工作剛好也在用的那一下。
+_SLOT_WAIT = 5
 
 # 單次連線的握手上限。同區正常是 0.2-0.6 秒，10 秒代表真的有問題。
 _CONNECT_TIMEOUT = 10
@@ -178,8 +182,8 @@ class _Connections:
         """
         tenant = tenancy.current()
 
-        # 在取得名額之前記錄，理由跟原本一樣：等名額等了 20 秒也是「這段
-        # 期間有人在用資料庫」，算成沒有存取會低估密集度（見 db/idle_gap.py）。
+        # 在取得名額之前記錄：等名額的時候也是「這段期間有人在用資料庫」，算成沒有
+        # 存取會低估密集度（見 db/idle_gap.py）。
         idle_gap.mark()
 
         wait = _SLOT_WAIT if timeout is None else timeout

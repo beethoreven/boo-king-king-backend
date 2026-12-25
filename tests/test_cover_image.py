@@ -100,3 +100,84 @@ def test_a_gif_with_a_huge_comment_does_not_stall():
     started = time.perf_counter()
     cover_image.to_webp(data)
     assert time.perf_counter() - started < 2
+
+
+# ── 記憶體用量 ───────────────────────────────────────────────────
+
+_MEASURE = """
+import io, resource, sys
+from PIL import Image
+from admin_utils import cover_image
+raw = open(sys.argv[1], "rb").read()
+cover_image.to_webp(open(sys.argv[2], "rb").read())        # 先轉一張小的，把編碼器載進來
+unit = 1 if sys.platform == "darwin" else 1024
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+out = Image.open(io.BytesIO(cover_image.to_webp(raw)))
+after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+print(out.size[0], out.size[1], (after - before) // (1024 * 1024))
+"""
+
+
+def test_a_forty_megapixel_photo_does_not_need_forty_megapixels_of_memory(tmp_path):
+    """在另一個行程裡量：整張解開是 160 MB，先縮再處理只用到其中一小部分。"""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    big, small = tmp_path / "big.jpg", tmp_path / "small.jpg"
+    Image.new("L", (8000, 5000), 90).convert("RGB").save(big, "JPEG", quality=70)
+    Image.new("RGB", (64, 64), "red").save(small, "JPEG")
+    out = subprocess.run([sys.executable, "-c", _MEASURE, str(big), str(small)],
+                         cwd=Path(cover_image.__file__).resolve().parent.parent,
+                         capture_output=True, text=True, check=True)
+    width, height, grown_mb = map(int, out.stdout.split())
+    assert (width, height) == (1200, 750)
+    assert grown_mb < 90, f"多用了 {grown_mb} MB"
+
+
+@pytest.mark.parametrize("fmt, extra", [("PNG", {}), ("WEBP", {"quality": 1, "method": 0}),
+                                        ("JPEG", {"progressive": True, "quality": 20})])
+def test_formats_that_must_be_fully_decoded_have_a_lower_limit(fmt, extra):
+    raw = _saved(Image.new("RGB", (4100, 4000), "white"), fmt, **extra)      # 1640 萬像素
+    with pytest.raises(cover_image.CoverError, match="像素太多"):
+        cover_image.to_webp(raw)
+
+
+@pytest.mark.parametrize("orientation, expected", [(1, (900, 675)), (6, (900, 1200)), (8, (900, 1200))])
+def test_sideways_photos_fill_the_same_box_after_being_turned(orientation, expected):
+    """直拍的照片存成橫的：轉正之後才是要塞進框裡的樣子，而且方向要對。"""
+    img = Image.new("RGB", (4000, 3000), "blue")
+    img.paste("red", (0, 0, 2000, 3000))              # 存檔的樣子：左半紅、右半藍
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    out = Image.open(io.BytesIO(cover_image.to_webp(_saved(img, "JPEG", exif=exif), (900, 1600))))
+    assert out.size == expected
+    w, h = out.size
+    red_at = {1: (w // 4, h // 2), 6: (w // 2, h // 4), 8: (w // 2, h * 3 // 4)}[orientation]
+    r, _g, b = out.convert("RGB").getpixel(red_at)
+    assert r > 200 and b < 60
+    assert not dict(out.getexif())
+
+
+def test_transparency_and_palettes_survive_shrinking():
+    logo = Image.new("RGBA", (3000, 1000), (0, 0, 0, 0))
+    logo.paste((255, 0, 0, 255), (0, 0, 1500, 1000))
+    out = Image.open(io.BytesIO(cover_image.to_webp(_saved(logo, "PNG"))))
+    assert out.mode == "RGBA" and out.size == (1200, 400)
+    assert out.getpixel((1000, 200))[3] == 0 and out.getpixel((200, 200))[:3] > (240, 0, 0)
+
+    gradient = Image.linear_gradient("L").resize((2400, 2400)).convert("P")
+    out = Image.open(io.BytesIO(cover_image.to_webp(_saved(gradient, "GIF"))))
+    assert out.size == (1200, 1200)
+
+
+def test_only_one_image_is_converted_at_a_time(monkeypatch):
+    monkeypatch.setattr(cover_image, "_CONVERT_WAIT_SECONDS", 0.05)
+    raw = _saved(Image.new("RGB", (20, 20)), "PNG")
+    with cover_image._converting:
+        with pytest.raises(cover_image.CoverError, match="再試一次"):
+            cover_image.to_webp(raw)
+    assert cover_image.to_webp(raw), "上一張做完就輪得到"
+    with pytest.raises(cover_image.CoverError):
+        cover_image.to_webp(b"not an image")
+    assert cover_image.to_webp(raw), "失敗也要把位子讓出來"

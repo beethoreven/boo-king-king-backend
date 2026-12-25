@@ -15,7 +15,7 @@ from flask import g, jsonify, request
 
 import tenancy
 from admin_utils import audit
-from auth_utils import guard, ip_guard, whitelist
+from auth_utils import burst, guard, ip_guard, whitelist
 from auth_utils.google_auth import extract_bearer_token
 from auth_utils.user_status import active_sql
 from auth_utils import sessions as sessions_mod
@@ -38,9 +38,9 @@ def _authenticate() -> tuple[dict | None, tuple | None]:
     token = extract_bearer_token(request)
     if not token:
         return None, (jsonify({"error": "未提供登入憑證"}), 401)
-    # ★ 偽造的 token（包括別家店的）在這裡就擋掉，不開連線——開連線本身就會
-    #   把這家店的資料庫叫醒（見 auth_utils/sessions.py 的「token 的形狀與簽章」）。
-    if not sessions_mod.is_authentic(token):
+    # ★ 偽造的 token（包括別家店的）與已知不在的 token 在這裡就擋掉，不開連線——開連線
+    #   本身就會把這家店的資料庫叫醒（見 auth_utils/sessions.py 的「token 的形狀與簽章」）。
+    if not sessions_mod.worth_checking(token):
         return None, (jsonify({"error": "登入憑證無效或已過期"}), 401)
 
     # ★ 同一個 IP 的總量上限，不管用了幾個帳號（理由見 auth_utils/ip_guard.py）。
@@ -77,6 +77,8 @@ def _authenticate() -> tuple[dict | None, tuple | None]:
                 # 不用等 session token 自然過期。
                 user = whitelist.get_user(cur, email)
                 conn.commit()  # resolve_session 可能更新了 last_seen_at
+            # 連線都開了，順手把累積的「被擋請求次數」補寫進去（見 burst.py）。
+            burst.flush(conn)
 
     # ★ 兩種 403 要分得開。
     #
@@ -169,6 +171,9 @@ def admin_display_name() -> str | None:
 def _log_incident(user_id: int, email: str, kind: str, detail: str) -> None:
     """把異常寫進 abuse_log；如果這一筆讓點數到了門檻，順便把人踢下線。
 
+    ★ 同一個人一直觸發時，不是每一次都開連線寫（見 burst.py）：加點與停權只在每一陣
+      的第一次決定，其餘只是次數。
+
     紀錄失敗不能讓請求跟著失敗——這是觀測用的旁支，把它變成主要流程的
     單點故障，等於為了記錄問題而製造問題。
 
@@ -180,11 +185,14 @@ def _log_incident(user_id: int, email: str, kind: str, detail: str) -> None:
       掉的記點會留下一封「某某被停權了」的信，而管理員去看會找不到那個人
       的紀錄——信收不回來，只能不要寄錯。
     """
+    if burst.absorb("abuse_log", user_id, kind, {"path": request.path, "detail": detail}):
+        return
     outbox = None
     try:
         with pool.connection() as conn:
+            burst.flush(conn)
             with conn.cursor() as cur:
-                outcome = guard.record(cur, user_id, kind, request.path, detail)
+                outcome, row_id = guard.record(cur, user_id, kind, request.path, detail)
                 cur.execute("SELECT status FROM users WHERE id = %s", (user_id,))
                 row = cur.fetchone()
                 if row and row[0] == "banned":
@@ -192,7 +200,9 @@ def _log_incident(user_id: int, email: str, kind: str, detail: str) -> None:
                     whitelist.invalidate(email)
                 outbox = notify_events.on_abuse(cur, user_id, kind, outcome)
                 conn.commit()
+        burst.opened("abuse_log", user_id, kind, row_id)
     except Exception:  # noqa: BLE001 - 觀測失敗不該影響主要流程
+        burst.failed("abuse_log", user_id, kind)
         return
     notifications.dispatch(outbox)
 

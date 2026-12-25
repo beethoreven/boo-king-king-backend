@@ -335,15 +335,27 @@ def test_client_ip_ignores_what_the_visitor_wrote_in_front(client, monkeypatch):
 
 
 
-def test_all_proxy_chain_does_not_fall_back_to_the_spoofable_first_entry():
-    """整串都落在代理網段（例如從 Cloudflare Worker 發出的請求）時，不能退回
-    最前面那段——那是使用者自己寫的。"""
+@pytest.mark.parametrize("header, expected", [
+    # 一般的訪客
+    ("36.227.139.114, 172.71.81.179, 10.29.8.12", "36.227.139.114"),
+    # 自己多帶一段：那一段在最左邊，不看
+    ("1.2.3.4,36.227.139.114, 172.71.81.179, 10.29.8.12", "36.227.139.114"),
+    # 內部的負載平衡可能不只一層
+    ("36.227.139.114, 172.71.81.179, 10.29.8.12, 10.30.1.1", "36.227.139.114"),
+    # 從 Cloudflare Worker 發出的請求：來源本身就是 Cloudflare 的位址，它就是答案
+    ("9.9.9.9, 2a06:98c0:3600::103, 172.71.81.179, 10.29.8.12", "2a06:98c0:3600::103"),
+    ("172.71.1.1, 172.71.81.179, 10.29.8.12", "172.71.1.1"),
+    # 只剩代理自己的位址：很多人算在一起，但不會被指定
+    ("172.71.81.179, 10.29.8.12", "172.71.81.179"),
+    ("10.29.8.12", "10.29.8.12"),
+])
+def test_the_source_is_read_by_counting_proxies_from_the_right(header, expected):
     import ip_limit
     from flask import Request
     from werkzeug.test import EnvironBuilder
 
-    req = Request(EnvironBuilder(headers={"X-Forwarded-For": "172.71.1.1, 172.71.81.179, 10.29.8.12"}).get_environ())
-    assert ip_limit.client_ip(req)[0] == "10.29.8.12"
+    req = Request(EnvironBuilder(headers={"X-Forwarded-For": header}).get_environ())
+    assert ip_limit.client_ip(req)[0] == expected
 
 
 def test_unpublishing_a_script_hides_its_intro_right_away(client, tokens):

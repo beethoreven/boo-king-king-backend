@@ -40,6 +40,7 @@ import threading
 import time
 
 import tenancy
+from bounded import make_room
 
 # 連續幾天完全沒有任何請求才讓 session 失效。90 天是針對「久久才來訂一次
 # 遊戲」的玩家：隔兩個月回來還能直接用。
@@ -57,19 +58,23 @@ _touch_lock = threading.Lock()
 
 
 class _TokenState:
-    """一家店的兩份字典（理由見檔案開頭「多店家」）。"""
+    """一家店的三份字典（理由見檔案開頭「多店家」）。"""
 
-    __slots__ = ("last_touched", "resolved")
+    __slots__ = ("last_touched", "resolved", "gone")
 
     def __init__(self) -> None:
-        # 兩份都用 token 的雜湊當鍵（見 hash_token）。
+        # 三份都用 token 的雜湊當鍵（見 hash_token）。
         # 雜湊 → 上次真的寫 last_seen_at 的時間
         self.last_touched: dict[str, float] = {}
         # 雜湊 → (到期時間, email)，見下方「token → email 的解析快取」
         self.resolved: dict[str, tuple[float, str]] = {}
+        # 雜湊 → 到期時間：查過、資料庫裡沒有的 token，見 worth_checking
+        self.gone: dict[str, float] = {}
 
 
 _tokens = tenancy.PerTenant(_TokenState)
+# 每一份字典最多幾筆（見 bounded.py）。
+_MAX_ENTRIES = 5_000
 
 # ── token → email 的解析快取 ────────────────────────────────
 #
@@ -128,13 +133,43 @@ def _tag(random_part: str) -> str:
 def is_authentic(token: str | None) -> bool:
     """這張 token 是不是**這家店**簽發的。純記憶體運算，不碰資料庫。
 
-    ★ 每一條會為了查 token 而開連線的路（require_auth、/auth/status、
-      /auth/register、/auth/logout）都要在開連線**之前**先問這一支。
+    要決定「該不該開連線去查」的地方問 worth_checking，不是這一支。
     """
     if not token or not _TOKEN_SHAPE.match(token):
         return False
     random_part, tag = token[:_RANDOM_HEX], token[_RANDOM_HEX:]
     return hmac.compare_digest(tag, _tag(random_part))
+
+
+# 查過、資料庫裡沒有的 token 記多久。
+#
+# ★ 可以記這麼久：token 有 160 位元的亂數，一張「現在沒有」的不可能之後才出現——新發的
+#   那一張在交給使用者之前就已經寫進資料庫了。登出、被撤銷、過期也都不會復活。
+_GONE_SECONDS = 3600.0
+
+
+def worth_checking(token: str | None) -> bool:
+    """這張 token 值不值得開連線去查：是這家店簽發的，而且不是最近才查過、已經不在的。
+    純記憶體運算，不碰資料庫。
+
+    ★ 每一條會為了查 token 而開連線的路（require_auth、/auth/status、
+      /auth/register、/auth/logout）都要在開連線**之前**先問這一支。
+    """
+    if not is_authentic(token):
+        return False
+    gone = _tokens.get().gone
+    with _touch_lock:
+        return gone.get(hash_token(token), 0.0) <= time.monotonic()
+
+
+def _remember_gone(token_hash: str) -> None:
+    """記住這張不在資料庫裡。★ 只在真的查過、查不到的時候呼叫；刪除當下不要呼叫——
+    那個交易還可能回捲，token 就還是有效的。"""
+    gone = _tokens.get().gone
+    now = time.monotonic()
+    with _touch_lock:
+        make_room(gone, _MAX_ENTRIES, lambda until: until <= now)
+        gone[token_hash] = now + _GONE_SECONDS
 
 
 def hash_token(token: str) -> str:
@@ -214,11 +249,10 @@ def resolve_session(cur, token: str | None) -> str | None:
     """token 有效就回傳對應的 email，並視情況更新 last_seen_at；
     無效（不存在或閒置過久）回傳 None，過期的話順便把那筆刪掉。
 
-    成功的結果會進解析快取（見上方 _RESOLVE_TTL_SECONDS）。失敗的**不會**
-    ——無效 token 通常代表有人在亂試，快取那個結果只是幫他省事，而且會讓
-    「剛登入的新 token」在窗口內被誤判成無效。
+    兩種結果都會記著：成功的進解析快取（見上方 _RESOLVE_TTL_SECONDS），查不到的記進
+    worth_checking 用的那一份，同一張再來就不必開連線。
     """
-    # 呼叫端應該已經在開連線前問過 is_authentic；這裡再擋一次，萬一有新的
+    # 呼叫端應該已經在開連線前問過 worth_checking；這裡再擋一次，萬一有新的
     # 呼叫點忘了，至少不會拿偽造的 token 去查資料庫。
     if not is_authentic(token):
         return None
@@ -235,6 +269,7 @@ def resolve_session(cur, token: str | None) -> str | None:
     )
     row = cur.fetchone()
     if row is None:
+        _remember_gone(token_hash)
         return None
 
     email, fresh = row
@@ -246,8 +281,10 @@ def resolve_session(cur, token: str | None) -> str | None:
     _maybe_touch(cur, token_hash)
     if _RESOLVE_TTL_SECONDS > 0:
         state = _tokens.get()
+        now = time.monotonic()
         with _touch_lock:
-            state.resolved[token_hash] = (time.monotonic() + _RESOLVE_TTL_SECONDS, email)
+            make_room(state.resolved, _MAX_ENTRIES, lambda hit: hit[0] <= now)
+            state.resolved[token_hash] = (now + _RESOLVE_TTL_SECONDS, email)
     return email
 
 
@@ -336,6 +373,8 @@ def _maybe_touch(cur, token_hash: str) -> None:
     with _touch_lock:
         if now - state.last_touched.get(token_hash, 0.0) < _TOUCH_MIN_INTERVAL_SECONDS:
             return
+        make_room(state.last_touched, _MAX_ENTRIES,
+                  lambda at: now - at >= _TOUCH_MIN_INTERVAL_SECONDS)
         state.last_touched[token_hash] = now
     cur.execute("UPDATE sessions SET last_seen_at = NOW() WHERE token_hash = %s", (token_hash,))
 
@@ -355,6 +394,8 @@ def delete_session(cur, token: str | None) -> None:
         return
     token_hash = hash_token(token)
     cur.execute("DELETE FROM sessions WHERE token_hash = %s", (token_hash,))
+    if cur.rowcount == 0:
+        _remember_gone(token_hash)     # 本來就不在了：再送同一張來登出，不必再開連線
     _forget(token_hash)
 
 

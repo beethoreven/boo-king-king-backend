@@ -16,13 +16,19 @@ Render 前面有兩層代理：Cloudflare（172.71.x.x 這類）與 Render 自�
     沒帶標頭          36.227.139.114, 172.71.81.179, 10.29.8.12
     偽造 1.2.3.4      1.2.3.4,36.227.139.114, 172.71.81.179, 10.29.8.12
 
-所以**第一段是使用者愛寫什麼就寫什麼**——拿它來限流，攻擊者每次換一個假 IP
-就繞過了。正確的讀法是從右邊往左，跳過 Cloudflare 與私有網段的位址，遇到的
-第一個就是真正的使用者（client_ip）。
+所以**第一段是使用者愛寫什麼就寫什麼**，不能拿來限流。能相信的只有代理自己接上去的
+右邊那幾段，而代理的層數是固定的。正確的讀法是從右邊往左照層數跳（client_ip）：
+
+    1. 跳過私有網段的位址（Render 自己的負載平衡，可能不只一層）
+    2. 再跳過**剛好一個** Cloudflare 位址（那是 Cloudflare 接在 Render 前面的那一層）
+    3. 下一個就是連到 Cloudflare 的那個來源，不管它是誰的位址
+
+★ 第 2 步是「一個」，不是「全部」：來源本身也可能是 Cloudflare 的位址（例如從 Cloudflare
+  Worker 發出的請求），那時它就是答案，再往左就是請求自己帶的內容了。
 
 ★ 要是哪天 Cloudflare 多了新的網段而這裡沒更新，錯的方向是「把 Cloudflare 的
-  位址當成使用者」——很多人會擠在同一個 IP 下一起被限流（看得見的 429），
-  而不是讓攻擊者繞過。網段清單來自 https://www.cloudflare.com/ips/。
+  位址當成使用者」——很多人會擠在同一個 IP 下一起被限流（看得見的 429）。
+  網段清單來自 https://www.cloudflare.com/ips/。
 
 ## IPv6 以 /64 為單位計算
 
@@ -63,9 +69,8 @@ class Limiter:
         self.blocked_until: dict[str, float] = {}         # 來源 -> 封鎖到什麼時候
 
 
-# 代理自己的位址：Cloudflare 公布的網段（https://www.cloudflare.com/ips/，2026-10-26）
-# 加上私有網段（Render 內部的負載平衡是 10.x）。從右往左讀 X-Forwarded-For 時跳過這些。
-_PROXY_NETS = tuple(ipaddress.ip_network(n) for n in (
+# Cloudflare 公布的網段（https://www.cloudflare.com/ips/，2026-10-26）。
+_CLOUDFLARE_NETS = tuple(ipaddress.ip_network(n) for n in (
     "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
@@ -75,14 +80,21 @@ _PROXY_NETS = tuple(ipaddress.ip_network(n) for n in (
 ))
 
 
-def _is_proxy(value: str) -> bool:
+def _address(value: str):
     try:
-        addr = ipaddress.ip_address(value)
+        return ipaddress.ip_address(value)
     except ValueError:
-        return False
-    if addr.is_private or addr.is_loopback or addr.is_link_local:
-        return True
-    return any(addr in net for net in _PROXY_NETS)
+        return None
+
+
+def _is_internal(value: str) -> bool:
+    addr = _address(value)
+    return addr is not None and (addr.is_private or addr.is_loopback or addr.is_link_local)
+
+
+def _is_cloudflare(value: str) -> bool:
+    addr = _address(value)
+    return addr is not None and any(addr in net for net in _CLOUDFLARE_NETS)
 
 
 def client_ip(request) -> tuple[str, str]:
@@ -93,17 +105,16 @@ def client_ip(request) -> tuple[str, str]:
     """
     header = request.headers.get("X-Forwarded-For") or ""
     parts = [p.strip() for p in header.split(",") if p.strip()]
-    ip = None
-    for candidate in reversed(parts):
-        if not _is_proxy(candidate):
-            ip = candidate
-            break
-    if ip is None:
-        # 整串都是代理（或根本沒帶）。★ 不能退回第一段：那一段是使用者自己寫的
-        # （例如從 Cloudflare Worker 發出的請求，整串都會落在 Cloudflare 網段，
-        # 第一段就能任意指定）。取最右邊那段——它可能是代理自己的位址，那樣頂多
-        # 是很多人擠在同一個 IP 下一起被限流，不會被偽造。沒帶標頭（本機開發、
-        # 測試）就用連線的來源位址。
+    chain = list(parts)
+    while chain and _is_internal(chain[-1]):
+        chain.pop()
+    if len(chain) > 1 and _is_cloudflare(chain[-1]):
+        chain.pop()
+    if chain:
+        ip = chain[-1]
+    else:
+        # 整串都是內部位址，或根本沒帶標頭（本機開發、測試）。取最右邊那段：它是代理
+        # 自己的位址，頂多是很多人擠在同一個 IP 下一起被限流。沒帶就用連線的來源位址。
         ip = parts[-1] if parts else (request.remote_addr or "unknown")
     return ip[:64], header[-MAX_HEADER_CHARS:]
 

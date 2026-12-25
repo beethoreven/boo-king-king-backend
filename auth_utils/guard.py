@@ -38,6 +38,7 @@ import time
 from collections import deque
 
 import tenancy
+from bounded import make_room
 
 # ── 可調參數 ────────────────────────────────────────────────
 
@@ -54,7 +55,11 @@ RATE_LIMIT_PER_MINUTE = 240
 RATE_WINDOW_SECONDS = 60
 
 # 同一位使用者、同一種事件在這個窗口內重複發生時，累加既有那一列的
-# hits，不插新列。被打爆的時候，寫紀錄本身不該變成第二個壓力來源。
+# hits，不插新列。被打爆的時候，寫紀錄本身不該變成第二個壓力來源
+# （連線的次數另外由 burst.py 壓低）。
+#
+# ★ 窗口從那一列**第一次**發生的時間（first_at）算起，不是最後一次。看最後一次的話，
+#   每次合併都把窗口往後推，不間斷的那一種會永遠併在同一列、只記一次點。
 MERGE_WINDOW_SECONDS = 300
 
 # ★ 打開之後，壞請求累積到門檻就會自動停權。先跑一段時間確認記到的
@@ -87,6 +92,7 @@ KIND_RATE_LIMIT = "rate_limit"
 #   A 店 5 號一直重整，B 店 5 號會跟著被限流。
 
 _hits = tenancy.PerTenant(dict)  # user_id -> deque[時間]，每家店一份
+_MAX_TRACKED_USERS = 5_000
 _hits_lock = threading.Lock()
 
 
@@ -100,6 +106,8 @@ def check_rate(user_id: int) -> int | None:
     hits = _hits.get()
     now = time.monotonic()
     with _hits_lock:
+        if user_id not in hits:
+            make_room(hits, _MAX_TRACKED_USERS, _idle)
         dq = hits.setdefault(user_id, deque())
         _prune(dq, now)
         if len(dq) >= RATE_LIMIT_PER_MINUTE:
@@ -107,6 +115,10 @@ def check_rate(user_id: int) -> int | None:
             return max(1, int(RATE_WINDOW_SECONDS - (now - dq[0])) + 1)
         dq.append(now)
         return None
+
+
+def _idle(dq: deque) -> bool:
+    return not dq or time.monotonic() - dq[-1] > RATE_WINDOW_SECONDS
 
 
 def reset_rate(user_id: int | None = None) -> None:
@@ -122,11 +134,14 @@ def reset_rate(user_id: int | None = None) -> None:
 # ── 事件紀錄（資料庫）────────────────────────────────────────
 
 
-def record(cur, user_id: int, kind: str, path: str | None, detail: str | None) -> dict | None:
-    """寫一筆異常紀錄，短時間內的重複事件併進同一列。
+def record(cur, user_id: int, kind: str, path: str | None,
+           detail: str | None) -> tuple[dict | None, int]:
+    """寫一筆異常紀錄，短時間內的重複事件併進同一列。回傳 (加點的結果, 那一列的編號)。
 
-    回傳 add_point() 的結果（見那支），或 None——併進既有那一列時不加點，
-    沒有加點就沒有值得通知的事。呼叫端用這個回傳決定要不要寄通知信。
+    加點的結果是 add_point() 的回傳，或 None——併進既有那一列時不加點，
+    沒有加點就沒有值得通知的事。呼叫端用它決定要不要寄通知信。
+
+    ★ 呼叫端要先問過 burst.absorb，不是每個被擋的請求都走到這裡。
 
     合併的鍵是 (user_id, kind)，不含 path：一個人亂試的時候通常會換著
     不同的端點打，每支各自開一列反而看不出「這個人在戳」這件事。path
@@ -151,21 +166,24 @@ def record(cur, user_id: int, kind: str, path: str | None, detail: str | None) -
          WHERE id = (
              SELECT id FROM abuse_log
               WHERE user_id = %s AND kind = %s
-                AND last_at > NOW() - (%s::int * interval '1 second')
-              ORDER BY last_at DESC LIMIT 1
+                AND first_at > NOW() - (%s::int * interval '1 second')
+              ORDER BY first_at DESC LIMIT 1
          )
+        RETURNING id
         """,
         (path, detail, user_id, kind, MERGE_WINDOW_SECONDS),
     )
-    if cur.rowcount == 0:
-        cur.execute(
-            "INSERT INTO abuse_log (user_id, kind, path, detail) VALUES (%s, %s, %s, %s)",
-            (user_id, kind, path, detail),
-        )
-        # ★ 只有「開了新的一列」才加點——這正是「又犯了一次」的定義。
-        #   落在合併窗口內的重複事件只把 hits 加一，不加點。
-        return add_point(cur, user_id, kind)
-    return None
+    row = cur.fetchone()
+    if row is not None:
+        return None, row[0]
+    cur.execute(
+        "INSERT INTO abuse_log (user_id, kind, path, detail) VALUES (%s, %s, %s, %s) RETURNING id",
+        (user_id, kind, path, detail),
+    )
+    row_id = cur.fetchone()[0]
+    # ★ 只有「開了新的一列」才加點——這正是「又犯了一次」的定義。
+    #   落在合併窗口內的重複事件只把 hits 加一，不加點。
+    return add_point(cur, user_id, kind), row_id
 
 
 def add_point(cur, user_id: int, kind: str) -> dict | None:

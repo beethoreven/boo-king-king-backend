@@ -56,6 +56,7 @@ import re
 from datetime import date
 
 import tenancy
+from auth_utils import burst
 from db.connection import pool
 
 log = logging.getLogger(__name__)
@@ -192,13 +193,20 @@ def record_denied(actor_id: int, action: str, target=None) -> None:
     ★ 呼叫端手上不能還拿著連線（例如在 with pool.connection() 裡面呼叫）：同時
       持有兩條，尖峰時會把連線上限用光而互相等死（理由見 decorators._authenticate）。
     ★ 失敗只記 log。log 只寫例外的類別，不寫原文：連線錯誤的原文有時會帶出連線字串。
+    ★ 同一個人一直試同一個動作時，不是每一次都開連線（見 auth_utils/burst.py）。
     """
+    check_action(action)
+    if burst.absorb("audit_log", actor_id, action, {"target": _target(target)}):
+        return
     try:
         with pool.connection() as conn:
+            burst.flush(conn)
             with conn.cursor() as cur:
-                _merge_denied(cur, actor_id, action, target)
+                row_id = _merge_denied(cur, actor_id, action, target)
                 conn.commit()
+        burst.opened("audit_log", actor_id, action, row_id)
     except Exception as exc:  # noqa: BLE001 - 擋下已經成立，紀錄失敗不該把 403 變成 500
+        burst.failed("audit_log", actor_id, action)
         log.warning("操作紀錄（被拒）寫入失敗：%s", type(exc).__name__)
 
 
@@ -212,8 +220,8 @@ def record_denied_in_tx(cur, actor_id: int, action: str, target=None) -> None:
     _merge_denied(cur, actor_id, action, target)
 
 
-def _merge_denied(cur, actor_id: int, action: str, target) -> None:
-    """同一個人、同一個動作在窗口內已經有一列就併進去，沒有才新增。
+def _merge_denied(cur, actor_id: int, action: str, target) -> int:
+    """同一個人、同一個動作在窗口內已經有一列就併進去，沒有才新增。回傳那一列的編號。
 
     ★ 先下 advisory lock 再做「找不到就新增」，理由同 guard.record：一波併發進來
       會有好幾個執行緒同時查到「沒有」而各自新增，同一陣嘗試被拆成好幾列。
@@ -231,15 +239,19 @@ def _merge_denied(cur, actor_id: int, action: str, target) -> None:
                 AND last_at > NOW() - (%s::int * interval '1 second')
               ORDER BY last_at DESC LIMIT 1
          )
+        RETURNING id
         """,
         (target, actor_id, action, DENIED, MERGE_WINDOW_SECONDS),
     )
-    if cur.rowcount == 0:
+    row = cur.fetchone()
+    if row is None:
         cur.execute(
             "INSERT INTO audit_log (tenant, actor_id, action, target, result) "
-            "VALUES (%s, %s, %s, %s, %s)",
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
             (tenancy.current().id, actor_id, action, target, DENIED),
         )
+        row = cur.fetchone()
+    return row[0]
 
 
 def purge(cur) -> int:

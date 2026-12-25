@@ -15,6 +15,8 @@ API key 過期——這些都不該讓玩家看到「預約失敗」。所以這
      讓待寄的信無限堆積把記憶體吃光。
   4. **每一層都包 try/except。** 連「組信」本身都包——範本裡打錯一個變數
      不該讓預約 500。
+  5. **每家店一天有上限**（functions 的 mail_max_per_day）。所有店共用同一個寄信
+     帳號的每日額度，一家店寄太多的話，別家店當天的信也寄不出去。
 
 ## 為什麼是背景執行緒而不是工作佇列
 
@@ -54,7 +56,7 @@ import requests
 
 import tenancy
 from auth_utils.user_status import active_sql
-from db import roles
+from db import functions, roles
 
 log = logging.getLogger(__name__)
 
@@ -309,6 +311,8 @@ def build(cur, key: str, recipients: list[dict], values: dict) -> Message | None
     # 上是同一個——會漏掉而且漏了不會有人發現的事，要放在共用的那一層。
     # 必填設定上面確認過都有值，直接用，不另外準備退路。
     values["link"] = _button_link(values["site_url"], key)
+    if not _take_daily_quota(cur, len(recipients)):
+        return None
     return Message(
         to=[{"email": r["email"], "name": r.get("name") or r["email"]} for r in recipients],
         sender={"email": values["sender_email"], "name": values["sender_name"]},
@@ -316,6 +320,30 @@ def build(cur, key: str, recipients: list[dict], values: dict) -> Message | None
         html_body=render(tpl["body"], values, body=True),
         tenant=tenancy.current().id,
     )
+
+
+def _take_daily_quota(cur, count: int) -> bool:
+    """這家店今天還能不能再寄 count 封（一封信寄給幾個人就算幾封，寄信服務也是這樣算）。
+
+    ★ 記在資料庫（mail_usage 只有一列），每個 worker、每次重啟都是同一個數字。用的是
+      呼叫端的交易：那筆預約最後回捲的話，額度也一起還回去。
+    """
+    limit = functions.number(cur, "mail_max_per_day")
+    cur.execute(
+        """
+        UPDATE mail_usage
+           SET sent = CASE WHEN day = today THEN sent ELSE 0 END + %(n)s, day = today
+          FROM (SELECT (NOW() AT TIME ZONE 'Asia/Taipei')::date AS today) t
+         WHERE CASE WHEN day = today THEN sent ELSE 0 END + %(n)s <= %(limit)s
+        """,
+        {"n": count, "limit": limit},
+    )
+    if cur.rowcount:
+        return True
+    _count(tenancy.current().id, "over_quota")
+    log.warning("今天的通知信已經到上限（%s 封），這一封不寄。要放寬改 functions 表的 "
+                "mail_max_per_day。", limit)
+    return False
 
 
 # ── 收件人 ──────────────────────────────────────────────────────
@@ -380,10 +408,10 @@ _worker_lock = threading.Lock()
 
 
 class _Counts:
-    __slots__ = ("sent", "failed", "dropped")
+    __slots__ = ("sent", "failed", "dropped", "over_quota")
 
     def __init__(self) -> None:
-        self.sent = self.failed = self.dropped = 0
+        self.sent = self.failed = self.dropped = self.over_quota = 0
 
 
 # 每家店一份。背景執行緒依信上的 tenant 記帳（for_tenant），請求裡用 get()。
@@ -477,5 +505,6 @@ def stats() -> dict:
         "sent": counts.sent,
         "failed": counts.failed,
         "dropped": counts.dropped,
+        "over_quota": counts.over_quota,
         "queued": _outbox.qsize() if _outbox else 0,
     }

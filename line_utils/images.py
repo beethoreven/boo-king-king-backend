@@ -84,13 +84,25 @@ URL_TTL_SECONDS = 7 * 24 * 3600
 CACHE_SECONDS = 600.0
 _MAX_CACHE_BYTES = 8 * 1024 * 1024
 
+# 網址有效 7 天，誰拿到都可以一直來抓，所以每天有兩個上限（每家店、每個 worker 各算
+# 各的，台北時間午夜歸零）：
+#   重畫幾次   每畫一次要查一次資料庫。每個網址的**第一次**不算（網址只有店家人員查詢時
+#              才會發出去）；之後的次數用完，就繼續給手上那一張舊的，圖上印著「截至幾點」。
+#   送出多少   一張幾十 KB，正常一天用不到這個的十分之一。
+MAX_REDRAWS_PER_DAY = 20
+MAX_BYTES_PER_DAY = 20 * 1024 * 1024
+
 
 class _Cache:
-    __slots__ = ("images", "size")
+    __slots__ = ("images", "size", "day", "redraws", "sent")
 
     def __init__(self) -> None:
-        self.images: dict[str, tuple[float, bytes]] = {}   # 網址那一段 -> (到期時間, PNG)
+        # 網址那一段 -> (到期時間, PNG)。到期的先留著，重畫的次數用完時還給得出東西。
+        self.images: dict[str, tuple[float, bytes]] = {}
         self.size = 0
+        self.day = None
+        self.redraws = 0
+        self.sent = 0
 
 
 _cache = tenancy.PerTenant(_Cache)
@@ -115,6 +127,44 @@ def cached(token: str) -> bytes | None:
         if hit is not None and hit[0] > time.monotonic():
             return hit[1]
     return None
+
+
+def _roll_day(c: _Cache) -> None:
+    today = datetime.now(_TAIPEI).date()
+    if c.day != today:
+        c.day, c.redraws, c.sent = today, 0, 0
+
+
+def may_draw(token: str) -> bool:
+    """這個網址現在可不可以再畫一張（規則見 MAX_REDRAWS_PER_DAY）。回 True 就算用掉一次。"""
+    c = _cache.get()
+    with _cache_lock:
+        if token not in c.images:
+            return True
+        _roll_day(c)
+        if c.redraws >= MAX_REDRAWS_PER_DAY:
+            return False
+        c.redraws += 1
+        return True
+
+
+def last_drawn(token: str) -> bytes | None:
+    """這個網址上一次畫的圖，過了 CACHE_SECONDS 也給。"""
+    c = _cache.get()
+    with _cache_lock:
+        hit = c.images.get(token)
+        return hit[1] if hit is not None else None
+
+
+def may_send(size: int) -> bool:
+    """今天還送不送得出這麼多。回 True 就算送出去了。"""
+    c = _cache.get()
+    with _cache_lock:
+        _roll_day(c)
+        if c.sent + size > MAX_BYTES_PER_DAY:
+            return False
+        c.sent += size
+        return True
 
 
 def remember(token: str, png: bytes) -> None:

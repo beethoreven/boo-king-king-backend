@@ -48,7 +48,7 @@ _LINE_NS = uuid.uuid5(uuid.NAMESPACE_URL, "boo-king-king/line-webhook")
 #   場就會悄悄掛到別人名下，而且看不出是誰在 LINE 上訂的。
 
 
-def _owner_name(cur) -> str:
+def owner_name(cur) -> str:
     """店主的名字——沒權限的人被告知「請聯繫誰」，忙碌日那兩句也帶這個名字。
 
     ★ 店主就是單一主持人模式的那位主持人（functions.SINGLE_GM_USER_ID）：
@@ -132,7 +132,7 @@ def handle_command(cur, text: str, webhook_event_id: str, *,
     #   排在最前面也代表沒權限的人拿不到「找不到這齣」「那個時間已經有場」
     #   這些回覆——那些等於在告訴他劇本名單與場次狀況。
     if not is_staff(cur, sender):
-        return line_template.render(cur, "no_permission", owner_name=_owner_name(cur)), None
+        return line_template.render(cur, "no_permission", owner_name=owner_name(cur)), None
 
     kind, payload = commands.parse(text)
 
@@ -228,7 +228,7 @@ def _failure_text(cur, exc: BookingError) -> str:
         log.warning("LINE：沒有原因代碼的訂場失敗，回了 conflict。原訊息：%s", exc)
         key = "conflict"
     if key in _NEEDS_OWNER:
-        return line_template.render(cur, key, owner_name=_owner_name(cur))
+        return line_template.render(cur, key, owner_name=owner_name(cur))
     return line_template.render(cur, key)
 
 

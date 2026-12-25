@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 
 import psycopg
 import pytest
@@ -139,8 +140,17 @@ def test_ready_does_not_echo_driver_errors(client, monkeypatch, caplog):
     ("password='two words' host=h", "two words"),
     ("postgresql://owner:pa/ss@ep-x.neon.tech/db", "pa/ss"),      # 密碼裡有 /
 ])
-def test_secrets_are_redacted_from_logged_errors(app_module, raw, leaked):
-    assert leaked not in app_module._redact_secrets(raw)
+def test_secrets_are_redacted_from_every_log_line(app_module, raw, leaked):
+    """掛在根 logger 上的格式器負責，不靠每個寫 log 的地方記得；例外的堆疊也一樣。"""
+    handler = next(h for h in logging.getLogger().handlers
+                   if type(h.formatter).__name__ == "RedactingFormatter")
+    try:
+        raise RuntimeError(raw)
+    except RuntimeError:
+        record = logging.LogRecord("x", logging.WARNING, "f", 1, "連不上：%s", (raw,), sys.exc_info())
+    record.tenant = "-"
+    line = handler.format(record)
+    assert leaked not in line and "連不上" in line and "Traceback" in line
 
 
 # ── 降級 ────────────────────────────────────────────────────────

@@ -25,12 +25,27 @@
 
 from __future__ import annotations
 
+import logging
+
 from admin_utils import audit
 from auth_utils import guard, sessions
 from db import bookings as bookings_db
 from db import intro as intro_db
 from db import listing
 import intro_public
+from redact import redact_secrets
+
+log = logging.getLogger(__name__)
+
+
+def _failed(step: str, exc: Exception) -> str:
+    """一段失敗了：回應只放「哪一段、哪一類錯誤」，原文遮過之後寫進 log。
+
+    ★ 回應會被排程服務存下來，而資料庫驅動的錯誤原文可能帶著主機、帳號，甚至整串連線
+      字串（同 /api/ready 的理由）。
+    """
+    log.warning("排程的 %s 失敗：%s：%s", step, type(exc).__name__, redact_secrets(str(exc)))
+    return f"{step}: {type(exc).__name__}"
 
 
 def _count_listing(cur) -> int:
@@ -73,7 +88,7 @@ def run_batch(pool, *, lookback_days) -> dict:
                     conn.commit()
         except Exception as exc:  # noqa: BLE001 - 要讓其他支照跑，不能讓例外中斷
             result[key] = None
-            errors.append(f"{key}: {exc}")
+            errors.append(_failed(key, exc))
 
     # 漏網的場次數：已經結束、卻超出回看窗口而不會再被處理的。手動整理
     # （lookback_days=None）跑完之後這個數字必然是 0，因為那一版沒有窗口。
@@ -83,7 +98,7 @@ def run_batch(pool, *, lookback_days) -> dict:
                 result["stale_booked"] = bookings_db.count_stale_booked(cur)
     except Exception as exc:  # noqa: BLE001
         result["stale_booked"] = None
-        errors.append(f"stale_booked: {exc}")
+        errors.append(_failed("stale_booked", exc))
 
     # 簡介頁的瀏覽紀錄：把記憶體裡暫存的寫進去，再清掉超過保留期限的
     # （為什麼不是每看一次就寫，見 intro_public.py 開頭）。
@@ -97,7 +112,7 @@ def run_batch(pool, *, lookback_days) -> dict:
     except Exception as exc:  # noqa: BLE001
         intro_public.give_back(rows)
         result["intro_views_saved"] = None
-        errors.append(f"intro_views: {exc}")
+        errors.append(_failed("intro_views", exc))
 
     if errors:
         result["errors"] = errors
@@ -129,7 +144,7 @@ def run_weekly(pool) -> dict:
                 conn.commit()
     except Exception as exc:  # noqa: BLE001
         result["decayed_users"] = None
-        errors.append(f"decay: {exc}")
+        errors.append(_failed("decay", exc))
 
     # 清掉過期的 session。
     #
@@ -147,7 +162,7 @@ def run_weekly(pool) -> dict:
                 conn.commit()
     except Exception as exc:  # noqa: BLE001
         result["purged_sessions"] = None
-        errors.append(f"purge_sessions: {exc}")
+        errors.append(_failed("purge_sessions", exc))
 
     if errors:
         result["errors"] = errors

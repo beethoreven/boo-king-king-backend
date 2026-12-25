@@ -13,6 +13,7 @@ from __future__ import annotations
 import hmac
 import os
 import re
+import threading
 import uuid
 from datetime import date, time
 from functools import wraps
@@ -28,7 +29,7 @@ from flask_cors import CORS  # noqa: E402
 
 import tenancy  # noqa: E402
 
-from auth_utils import guard, profile, sessions, whitelist  # noqa: E402
+from auth_utils import burst, contact, guard, profile, sessions, whitelist  # noqa: E402
 from auth_utils.decorators import admin_display_name, require_auth, require_role  # noqa: E402
 from auth_utils.google_auth import extract_bearer_token, verify_google_id_token  # noqa: E402
 from auth_utils.user_status import effective_status_sql  # noqa: E402
@@ -44,16 +45,18 @@ from db import roles  # noqa: E402
 from db import schedule  # noqa: E402
 from db import slot_cache  # noqa: E402
 from db.bookings import BookingError  # noqa: E402
-from db.connection import pool  # noqa: E402
+from db.connection import DatabaseBusy, pool  # noqa: E402
 from line_utils import client as line_client  # noqa: E402
 from line_utils import handler as line_handler  # noqa: E402
 from line_utils import images as line_images  # noqa: E402
 from line_utils import signature as line_signature  # noqa: E402
+from line_utils import staff as line_staff  # noqa: E402
 import notifications  # noqa: E402
 import notify_events  # noqa: E402
 import intro_public  # noqa: E402
 import ip_limit  # noqa: E402
 from auth_utils import ip_guard  # noqa: E402
+from redact import RedactingFormatter, redact_secrets  # noqa: E402
 
 # ── log：每一行都標上店家 ────────────────────────────────────────
 #
@@ -76,7 +79,8 @@ import sys as _sys  # noqa: E402
 _root_log = logging.getLogger()
 if not any(isinstance(f, tenancy.LogContext) for h in _root_log.handlers for f in h.filters):
     _h = logging.StreamHandler(_sys.stderr)
-    _h.setFormatter(logging.Formatter("[%(tenant)s] %(levelname)s %(name)s: %(message)s"))
+    # 每一行都遮過帳號密碼（見 redact.py）。
+    _h.setFormatter(RedactingFormatter("[%(tenant)s] %(levelname)s %(name)s: %(message)s"))
     _h.addFilter(tenancy.LogContext())
     _root_log.addHandler(_h)
     _root_log.setLevel(logging.WARNING)
@@ -192,6 +196,36 @@ app.wsgi_app = _StripVariant(app.wsgi_app)
 _NO_PREFIX_OK = {"/api/health"}
 
 
+# ── 一家店同時最多處理幾個請求 ─────────────────────────────────
+#
+# 好幾家店共用同一組執行緒（gunicorn 的 --threads）。一家店的請求變慢或變多時，全部
+# 執行緒都在等它的資料庫，別家店的請求連進都進不來。所以每家店留不到全部，上限是
+# 執行緒數減一，別家店就永遠有一條可用。
+#
+# ★ 改 --threads 時要一起改這個數字（環境變數 MAX_REQUESTS_PER_TENANT）。
+# ★ 只有一家店的服務不設（0）：沒有別家要讓。寫法同 db/connection.py 的 _MAX_PER_TENANT。
+# ★ 超過時馬上回 503，不排隊：排隊本身就佔著一條執行緒。還沒開始做任何事就退回，所以
+#   不管什麼方法，前端都可以直接重送（web 的 api.js 看到 code=busy 會自己重試）。
+_MAX_IN_FLIGHT = int(os.environ.get(
+    "MAX_REQUESTS_PER_TENANT", "0" if len(tenancy.all_tenants()) == 1 else "3"
+))
+_in_flight = tenancy.PerTenant(lambda: threading.BoundedSemaphore(_MAX_IN_FLIGHT))
+
+
+def _busy(code: str):
+    resp = jsonify({"error": "現在使用的人比較多，請稍候再試", "code": code})
+    resp.headers["Retry-After"] = "1"
+    return resp, 503
+
+
+@app.errorhandler(DatabaseBusy)
+def _database_busy(exc):
+    """等不到資料庫連線的名額。跟上面分開一個 code：這時候請求可能已經做了一半，
+    不是每一種都能直接重送。"""
+    app.logger.warning("等不到資料庫連線的名額：%s", exc)
+    return _busy("db_busy")
+
+
 @app.before_request
 def _select_tenant():
     """依前綴決定這個請求是哪一家店；之後這個請求碰到的一切都是那一家的。
@@ -237,12 +271,22 @@ def _select_tenant():
             "detail": f"來源 {origin} 不在 {tenant.id} 的 ALLOWED_ORIGINS 裡。",
         }), 403
 
+    # 預檢（OPTIONS）不算：它不做事，而且被擋下來的話，瀏覽器只會說跨來源錯誤，前端連
+    # 「等一下再試」都不知道。
+    if _MAX_IN_FLIGHT and request.method != "OPTIONS":
+        slots = _in_flight.get()
+        if not slots.acquire(blocking=False):
+            return _busy("busy")
+        g.in_flight = slots
     return None
 
 
 @app.teardown_request
 def _release_tenant(_exc):
-    """請求結束，把目前的店家還原（見 _select_tenant 的說明）。"""
+    """請求結束，歸還名額、把目前的店家還原（見 _select_tenant 的說明）。"""
+    slots = g.pop("in_flight", None)
+    if slots is not None:
+        slots.release()
     token = g.pop("tenant_token", None)
     if token is not None:
         tenancy.deactivate(token)
@@ -336,8 +380,13 @@ def _record_bad_request(user: dict, message: str) -> None:
     # 管理員不記點，理由同速率限制（見 decorators.py）。
     if user.get("role", 3) <= 1:
         return
+    kind = guard.KIND_BAD_REQUEST
+    # 同一個人一直送的話，不是每一次都開連線寫（見 auth_utils/burst.py）。
+    if burst.absorb("abuse_log", user["id"], kind, {"path": request.path, "detail": message}):
+        return
     try:
         with pool.connection() as conn:
+            burst.flush(conn)
             with conn.cursor() as cur:
                 # record() 內部會在「開了新的一列」時自動加點，點數到門檻
                 # 就把狀態改成 banned（見 auth_utils/guard.py）。這裡負責
@@ -346,12 +395,12 @@ def _record_bad_request(user: dict, message: str) -> None:
                 # 那兩件事不放進 guard 是因為循環相依——sessions 與
                 # whitelist 都會 import guard。
                 before = user.get("status")
-                guard.record(cur, user["id"], guard.KIND_BAD_REQUEST,
-                             request.path, message)
+                _outcome, row_id = guard.record(cur, user["id"], kind, request.path, message)
                 _revoke_if_banned(cur, user["id"], user["email"], before)
                 conn.commit()
+        burst.opened("abuse_log", user["id"], kind, row_id)
     except Exception:  # noqa: BLE001 - 觀測失敗不該影響主要流程
-        pass
+        burst.failed("abuse_log", user["id"], kind)
 
 
 def _audit(cur, action: str, target=None) -> None:
@@ -519,10 +568,12 @@ def _handle_line_event(event: dict) -> None:
         # 跟 bot 有互動之後才拿得到。任何人都能問——回的是「你自己的 id」，
         # 不是誰的秘密。
         if text.replace(" ", "").upper() in ("我的ID", "MYID"):
-            if reply_token and sender:
+            if reply_token and sender and not line_staff.too_often(sender):
                 line_client.reply(reply_token, f"你的 LINE userId：\n{sender}")
             return
 
+        if _line_denied(sender, reply_token):
+            return
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 # 權限在 handle_command 裡判斷，群組那條也是同一段。
@@ -530,6 +581,7 @@ def _handle_line_event(event: dict) -> None:
                     cur, text, event["webhookEventId"], sender=sender
                 )
                 outbox = _after_line_booking(cur, result, sender)
+                line_staff.refresh(cur)
             conn.commit()
         if reply_token:
             line_client.reply(reply_token, _line_messages(reply))
@@ -542,10 +594,13 @@ def _handle_line_event(event: dict) -> None:
         # 訊息都跟 bot 無關，每一則都留一筆 log 只會把真的錯誤淹掉。
         return
 
+    if _line_denied(source.get("userId"), reply_token):
+        return
     with pool.connection() as conn:
         with conn.cursor() as cur:
             reply, result = line_handler.handle_group_message(cur, event)
             outbox = _after_line_booking(cur, result, source.get("userId"))
+            line_staff.refresh(cur)
         conn.commit()
 
     if reply_token:
@@ -553,6 +608,16 @@ def _handle_line_event(event: dict) -> None:
     # ★ commit 之後才推播、才寄信，跟網站那幾條路同一條規則：交易回捲時
     #   不該有人已經收到「訂好了」。
     notify_events.send(outbox)
+
+
+def _line_denied(sender: str | None, reply_token: str | None) -> bool:
+    """不是店家人員的訊息在這裡就回絕，不開連線（見 line_utils/staff.py）。"""
+    text = line_staff.denial(sender)
+    if text is None:
+        return False
+    if text and reply_token:
+        line_client.reply(reply_token, text)
+    return True
 
 
 def _line_messages(reply):
@@ -592,8 +657,8 @@ def line_image(token: str):
 
     ## 7 天後過期；畫好的圖快取 10 分鐘
 
-    過期回 410，連資料庫都不碰。快取命中也不碰資料庫、不重畫。理由與那一行
-    [line-img] log 見 line_utils/images.py 的開頭。
+    過期回 410，連資料庫都不碰。快取命中也不碰資料庫、不重畫。每天重畫與送出的量
+    也有上限。理由與那一行 [line-img] log 見 line_utils/images.py。
     """
     if not line_client.enabled():
         return jsonify({"error": "LINE 未設定"}), 503
@@ -606,13 +671,17 @@ def line_image(token: str):
         line_images.log_expired(spec, issued=issued, user_agent=user_agent)
         return jsonify({"error": "這張圖的網址已過期，請重新查詢"}), 410
     png = line_images.cached(token)
-    if png is None:
+    if png is not None:
+        line_images.log_cache_hit(spec, issued=issued, user_agent=user_agent, size=len(png))
+    elif line_images.may_draw(token):
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 png = line_images.render(cur, spec, issued=issued, user_agent=user_agent)
         line_images.remember(token, png)
     else:
-        line_images.log_cache_hit(spec, issued=issued, user_agent=user_agent, size=len(png))
+        png = line_images.last_drawn(token)
+    if png is None or not line_images.may_send(len(png)):
+        return jsonify({"error": "今天看圖的次數已經到上限，請明天再試"}), 503
     resp = app.response_class(png, mimetype="image/png")
     # 網址含發出時間，每一次查詢都是新的網址，所以快取住也不會把別次的圖給
     # 錯人；被快取住的就是第一次抓到的那張，跟圖上的「截至幾點」一致。
@@ -703,7 +772,7 @@ def ready():
         #   那是完全不同的問題，而 PoolTimeout 對兩者是同一句話。
         stats = pool.get_stats()
         app.logger.warning("/api/ready 資料庫檢查失敗：%s：%s",
-                           type(exc).__name__, _redact_secrets(str(exc)))
+                           type(exc).__name__, redact_secrets(str(exc)))
         try:
             with psycopg.connect(tenant.database_url, connect_timeout=10) as _c:
                 with _c.cursor() as _cur:
@@ -713,7 +782,7 @@ def ready():
         except Exception as inner:  # noqa: BLE001
             detail = f"直連也失敗（{type(inner).__name__}），原因記在伺服器 log"
             app.logger.warning("/api/ready 直連資料庫也失敗：%s：%s",
-                               type(inner).__name__, _redact_secrets(str(inner)))
+                               type(inner).__name__, redact_secrets(str(inner)))
         return jsonify({
             "status": "degraded",
             "database": f"資料庫檢查失敗（{type(exc).__name__}），原因記在伺服器 log",
@@ -721,21 +790,6 @@ def ready():
             "pool_stats": stats,
             "config": config,
         }), 503
-
-
-# 連線字串裡的帳號密碼（scheme://帳號:密碼@主機）與 password=… 這種寫法。
-# ★ scheme:// 之後一路遮到最後一個 @：密碼裡可能有 /（照規定要編碼，但不能指望），
-#   遮多了只是少看到主機名稱，遮少了就是密碼進 log。
-_SECRET_IN_TEXT = re.compile(
-    r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s'\"]*@|\b(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)"
-)
-
-
-def _redact_secrets(text: str) -> str:
-    """錯誤訊息寫進 log 之前，遮掉裡面可能夾帶的帳號密碼。"""
-    return _SECRET_IN_TEXT.sub(
-        lambda m: f"{m.group(1)}***@" if m.group(1) else f"{m.group(2)}***", text
-    )
 
 
 @app.post("/auth/login")
@@ -868,9 +922,12 @@ def login():
 def logout():
     """登出。沒帶 token 或 token 不存在都視為成功——呼叫端要的結果
     （這張憑證不再有效）本來就已經成立。"""
+    limited = ip_guard.check_auth(request, "logout")
+    if limited:
+        return limited
     token = extract_bearer_token(request)
-    # 偽造的 token 不開連線（見 sessions.is_authentic）；對呼叫端而言結果一樣。
-    if sessions.is_authentic(token):
+    # 偽造的、已經不在的 token 不開連線（見 sessions.worth_checking）；對呼叫端而言結果一樣。
+    if sessions.worth_checking(token):
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 sessions.delete_session(cur, token)
@@ -894,8 +951,8 @@ def auth_status():
     token = extract_bearer_token(request)
     if not token:
         return jsonify({"error": "未提供登入憑證"}), 401
-    # 偽造的 token 不開連線（見 sessions.is_authentic）。
-    if not sessions.is_authentic(token):
+    # 偽造的、已經不在的 token 不開連線（見 sessions.worth_checking）。
+    if not sessions.worth_checking(token):
         return jsonify({"error": "登入憑證無效或已過期"}), 401
 
     with pool.connection() as conn:
@@ -961,8 +1018,8 @@ def register():
     token = extract_bearer_token(request)
     if not token:
         return jsonify({"error": "未提供登入憑證"}), 401
-    # 偽造的 token 不開連線（見 sessions.is_authentic）。
-    if not sessions.is_authentic(token):
+    # 偽造的、已經不在的 token 不開連線（見 sessions.worth_checking）。
+    if not sessions.worth_checking(token):
         return jsonify({"error": "登入憑證無效或已過期"}), 401
 
     body = request.get_json(silent=True) or {}
@@ -981,6 +1038,9 @@ def register():
             except whitelist.RegistrationsFull as exc:
                 conn.rollback()
                 return jsonify({"error": str(exc), "code": "registrations_full"}), 429
+            except contact.ContactInvalid as exc:
+                conn.rollback()
+                return jsonify({"error": str(exc), "fields": exc.fields}), 400
             except ValueError as exc:
                 conn.rollback()
                 return jsonify({"error": str(exc)}), 400
@@ -1021,7 +1081,7 @@ def get_profile():
 def update_profile():
     """改自己的聯絡資料。只吃 name / line_id / phone，其餘欄位忽略。"""
     body = request.get_json(silent=True) or {}
-    errors = profile.validate_contact(body)
+    errors = contact.validate(body)
     if errors:
         return jsonify({"error": "格式不正確", "fields": errors}), 400
     with pool.connection() as conn:
@@ -2073,6 +2133,7 @@ def admin_abuse_log():
         return bad_request("start 必須大於 0")
 
     with pool.connection() as conn:
+        burst.flush(conn, force=True)      # 還沒補寫的次數先寫進去，看到的才是現在的
         with conn.cursor() as cur:
             data = guard.list_log(cur, user_id=user_id, start=start)
             cur.execute("SELECT EXISTS (SELECT 1 FROM abuse_rule)")
@@ -2115,6 +2176,7 @@ def admin_clear_abuse_log():
             elif removed:
                 _audit(cur, "abuse.clear_all")
             conn.commit()
+    burst.forget("abuse_log", user_id)
     if user_id:
         guard.reset_rate(user_id)
     return jsonify({"removed": removed})
@@ -2135,6 +2197,7 @@ def admin_audit_log():
         return bad_request("start 必須大於 0")
 
     with pool.connection() as conn:
+        burst.flush(conn, force=True)
         with conn.cursor() as cur:
             data = audit.list_page(cur, start=start)
     return jsonify({**data, "retention_days": audit.RETENTION_DAYS})
