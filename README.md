@@ -315,7 +315,7 @@ Render 服務的建法（逐欄填什麼、兩個服務的差別）在 meta repo
 | `BREVO_TIMEOUT_SECONDS` | ⬜ | | 預設 10。Brevo 單次呼叫的逾時秒數 |
 | `DB_MAX_CONCURRENT` | ⬜ | | 預設 5。每個 worker 同時最多幾條資料庫連線 |
 | `DB_MAX_CONCURRENT_PER_TENANT` | ⬜ | | 每家店同時最多幾條。預設：只有一家店時等於 `DB_MAX_CONCURRENT`，好幾家時是 3 |
-| `MAX_REQUESTS_PER_TENANT` | ⬜ | | 每家店同時最多處理幾個請求。預設：只有一家店時不限（0），好幾家時是 3。改 Start Command 的 `--threads` 時要跟著改成執行緒數減一 |
+| `MAX_REQUESTS_PER_TENANT` | ⬜ | | 每家店同時最多處理幾個請求。預設：只有一家店時不限（0），好幾家時是 3。超過的回 503，前端會自己重送；LINE 與排程不會重送，所以不受這個上限影響。改 Start Command 的 `--threads` 時要跟著改成執行緒數減一 |
 | `INTRO_RATE_PER_MINUTE` | ⬜ | | 預設 30。簡介頁的瀏覽紀錄，每個 IP 每分鐘最多幾次 |
 | `PUBLISH_INTRO` | ⬜ | | `on` 或 `off`。預設：在 Render 上是 `on`，其他地方是 `off` |
 | `LINE_TIMEOUT_SECONDS` | ⬜ | | 預設 5。呼叫 LINE API 的逾時秒數 |
@@ -670,7 +670,7 @@ Pick one of the two configuration formats (details in `.env.example` and at the 
 | `BREVO_TIMEOUT_SECONDS` | ⬜ | | Default 10. Timeout of one Brevo call |
 | `DB_MAX_CONCURRENT` | ⬜ | | Default 5. Most database connections one worker holds at a time |
 | `DB_MAX_CONCURRENT_PER_TENANT` | ⬜ | | Most connections one venue holds at a time. Default: equal to `DB_MAX_CONCURRENT` with one venue, 3 with several |
-| `MAX_REQUESTS_PER_TENANT` | ⬜ | | Most requests one venue has in progress at a time. Default: unlimited (0) with one venue, 3 with several. When `--threads` in the start command changes, set this to the thread count minus one |
+| `MAX_REQUESTS_PER_TENANT` | ⬜ | | Most requests one venue has in progress at a time. Default: unlimited (0) with one venue, 3 with several. Requests over the limit get a 503, which the frontend retries by itself; LINE and the scheduler never retry, so the limit does not apply to them. When `--threads` in the start command changes, set this to the thread count minus one |
 | `INTRO_RATE_PER_MINUTE` | ⬜ | | Default 30. Intro-page view records per minute per IP |
 | `PUBLISH_INTRO` | ⬜ | | `on` or `off`. Default: `on` on Render, `off` everywhere else |
 | `LINE_TIMEOUT_SECONDS` | ⬜ | | Default 5. Timeout of one LINE API call |

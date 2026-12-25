@@ -207,10 +207,30 @@ _NO_PREFIX_OK = {"/api/health"}
 # ★ 只有一家店的服務不設（0）：沒有別家要讓。寫法同 db/connection.py 的 _MAX_PER_TENANT。
 # ★ 超過時馬上回 503，不排隊：排隊本身就佔著一條執行緒。還沒開始做任何事就退回，所以
 #   不管什麼方法，前端都可以直接重送（web 的 api.js 看到 code=busy 會自己重試）。
+#   不會自己重送的呼叫者不擋，見 _cannot_send_again。
 _MAX_IN_FLIGHT = int(os.environ.get(
     "MAX_REQUESTS_PER_TENANT", "0" if len(tenancy.all_tenants()) == 1 else "3"
 ))
 _in_flight = tenancy.PerTenant(lambda: threading.BoundedSemaphore(_MAX_IN_FLIGHT))
+
+
+def _cannot_send_again() -> bool:
+    """LINE 與排程收到 503 不會重送，擋下一次就是真的漏掉：指令沒有下文、群組裡是一張
+    破圖、那一天的批次沒跑。所以名額滿了也讓它們進來。
+
+    ★ 要先證明真的是它們（LINE 的簽章、我們簽的圖片網址、這家店的 JOB_TOKEN），否則誰都
+      能拿這幾個網址繞過上限。三種都是純運算，不碰資料庫。
+    """
+    if request.path.startswith("/api/jobs/"):
+        return _job_token_error() is None
+    if not (request.path.startswith("/line/") and line_client.enabled()):
+        return False
+    secret = line_client.channel_secret()
+    if request.path == "/line/webhook":
+        return line_signature.verify(
+            request.get_data(), request.headers.get("X-Line-Signature"), secret)
+    token = request.path.removeprefix("/line/img/").removesuffix(".png")
+    return line_images.verify(token, secret) is not None
 
 
 def _busy(code: str):
@@ -277,9 +297,10 @@ def _select_tenant():
     # 幾個人同時存檔就會互相等。
     if _MAX_IN_FLIGHT and request.method != "OPTIONS" and request.path != "/api/publish/verify":
         slots = _in_flight.get()
-        if not slots.acquire(blocking=False):
+        if slots.acquire(blocking=False):
+            g.in_flight = slots
+        elif not _cannot_send_again():
             return _busy("busy")
-        g.in_flight = slots
     return None
 
 
@@ -675,16 +696,20 @@ def line_image(token: str):
     if line_images.expired(issued):
         line_images.log_expired(spec, issued=issued, user_agent=user_agent)
         return jsonify({"error": "這張圖的網址已過期，請重新查詢"}), 410
-    png = line_images.cached(token)
-    if png is not None:
-        line_images.log_cache_hit(spec, issued=issued, user_agent=user_agent, size=len(png))
-    elif line_images.may_draw(token):
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                png = line_images.render(cur, spec, issued=issued, user_agent=user_agent)
-        line_images.remember(token, png)
-    else:
+    png, drawn = line_images.cached(token), False
+    if png is None:
+        with line_images.drawing() as my_turn:
+            # 排隊的時候，前一個人可能剛畫好同一張。
+            png = line_images.cached(token)
+            if png is None and my_turn and line_images.may_draw(token):
+                with pool.connection() as conn, conn.cursor() as cur:
+                    png = line_images.render(cur, spec, issued=issued, user_agent=user_agent)
+                line_images.remember(token, png)
+                drawn = True
+    if png is None:
         png = line_images.last_drawn(token)
+    elif not drawn:
+        line_images.log_cache_hit(spec, issued=issued, user_agent=user_agent, size=len(png))
     if png is None or not line_images.may_send(len(png)):
         return jsonify({"error": "今天看圖的次數已經到上限，請明天再試"}), 503
     resp = app.response_class(png, mimetype="image/png")

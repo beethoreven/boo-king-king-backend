@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import threading
 import time
 
@@ -233,6 +236,40 @@ def test_a_slow_store_leaves_room_for_the_others(client, app_module, tokens, mon
         [w.join() for w in workers]
     assert codes == [200, 200, 200]
     assert client.get(f"{A}/api/mmg", headers=_auth(tokens["a_admin"])).status_code == 200, "名額要還回來"
+
+
+def test_callers_that_never_send_again_still_get_in(client, app_module, monkeypatch):
+    """LINE 與排程收到 503 不會重送，名額滿了也要接。證明不了身分的照樣擋下。"""
+    import tenancy
+    from line_utils import images
+
+    monkeypatch.setattr(app_module.jobs, "run_weekly", lambda _pool: {})
+    raw = b'{"events": []}'
+
+    def webhook(secret):
+        signature = base64.b64encode(hmac.new(secret, raw, hashlib.sha256).digest()).decode()
+        return client.post(f"{A}/line/webhook", data=raw, headers={
+            "X-Line-Signature": signature, "Content-Type": "application/json"}).status_code
+
+    def weekly(token):
+        return client.post(f"{A}/api/jobs/weekly", headers={"X-Job-Token": token}).status_code
+
+    picture = images.sign("d20310105", "line-secret-a")
+    with tenancy.use("shop-a"):
+        slots = app_module._in_flight.get()
+    taken = [slots.acquire(blocking=False) for _ in range(3)]
+    try:
+        assert all(taken) and not slots.acquire(blocking=False)
+        assert webhook(b"line-secret-a") == 200
+        assert client.get(f"{A}/line/img/{picture}.png").status_code == 200
+        assert weekly("job-token-a") == 200
+
+        assert webhook(b"line-secret-b") == 503
+        assert client.get(f"{A}/line/img/{picture[:-1]}x.png").status_code == 503
+        assert weekly("job-token-b") == 503
+        assert client.get(f"{A}/api/me").status_code == 503
+    finally:
+        [slots.release() for _ in range(3)]
 
 
 def test_slots_are_returned_even_when_the_request_fails(client, tokens, monkeypatch):

@@ -63,6 +63,7 @@ import hmac
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
@@ -92,9 +93,12 @@ _MAX_CACHE_BYTES = 8 * 1024 * 1024
 MAX_REDRAWS_PER_DAY = 20
 MAX_BYTES_PER_DAY = 40 * 1024 * 1024
 
+# 排隊等別人畫好，最多等這麼久（見 drawing）。
+_DRAW_WAIT_SECONDS = 20.0
+
 
 class _Cache:
-    __slots__ = ("images", "size", "day", "redraws", "sent")
+    __slots__ = ("images", "size", "day", "redraws", "sent", "drawing")
 
     def __init__(self) -> None:
         # 網址那一段 -> (到期時間, PNG)。到期的先留著，重畫的次數用完時還給得出東西。
@@ -103,6 +107,7 @@ class _Cache:
         self.day = None
         self.redraws = 0
         self.sent = 0
+        self.drawing = threading.Lock()
 
 
 _cache = tenancy.PerTenant(_Cache)
@@ -133,6 +138,25 @@ def _roll_day(c: _Cache) -> None:
     today = datetime.now(_TAIPEI).date()
     if c.day != today:
         c.day, c.redraws, c.sent = today, 0, 0
+
+
+@contextmanager
+def drawing():
+    """輪到自己畫（一家店一次只有一個人在畫）。回傳輪到了沒。
+
+    訊息一出現，群組裡每台裝置就同時來抓同一張圖。各畫各的話，每一台都要一條資料庫連線
+    與一份 CPU，大家一起變慢，排在後面的等不到連線就成了破圖。排隊的話，第一個畫好，
+    其他人直接拿它那一張。
+
+    ★ 等太久就放棄（回 False）：畫的那一個可能卡在資料庫，不能讓大家陪它佔住執行緒。
+    """
+    lock = _cache.get().drawing
+    mine = lock.acquire(timeout=_DRAW_WAIT_SECONDS)
+    try:
+        yield mine
+    finally:
+        if mine:
+            lock.release()
 
 
 def may_draw(token: str) -> bool:

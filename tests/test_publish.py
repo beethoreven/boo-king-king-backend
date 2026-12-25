@@ -184,6 +184,34 @@ def test_the_daily_job_reports_a_push_that_keeps_failing(client, site):
     assert r.status_code == 500 and r.get_json()["errors"] == ["published: PublishError"]
 
 
+def test_a_site_that_never_answers_does_not_keep_the_admin_waiting(client, tokens, site, monkeypatch, caplog):
+    import publish
+    import tenancy
+
+    asked = []
+
+    def silent(method, url, *, timeout, **_):
+        asked.append(timeout)
+        time.sleep(timeout[1])
+        raise requests.ReadTimeout()
+
+    monkeypatch.setattr(publish.requests, "request", silent)
+    started = time.monotonic()
+    with tenancy.use("shop-a"):
+        assert publish.after_change(within=0.4) is False
+    assert time.monotonic() - started < 3 and len(asked) == 1
+    assert "ReadTimeout" in caplog.text, "要看得出是為什麼沒放成功"
+
+    def answering(method, url, *, timeout, **kw):
+        asked.append(timeout)
+        return site.request(method, url, **kw)
+
+    monkeypatch.setattr(publish.requests, "request", answering)
+    r = client.put(f"{A}/api/admin/mmg/1/intro", headers=_auth(tokens["a_admin"]), json={"synopsis": "好了"})
+    assert r.get_json()["published"] is True and _page(site)["synopsis"] == "好了"
+    assert asked[-1][1] <= publish.WAIT_SECONDS, "存檔走的是有時限的那一條"
+
+
 def test_everything_is_put_back_when_the_site_was_replaced(site):
     assert _sync() == 1
     site.files.clear()                      # 換了一個新的前端站：紀錄還在，那邊是空的

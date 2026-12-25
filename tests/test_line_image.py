@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -55,6 +56,39 @@ def test_a_fresh_url_is_drawn_once_then_served_from_memory(client, monkeypatch):
     again = client.get(url)          # 例如預覽圖與原圖是同一個網址
     assert again.status_code == 200 and again.data == first.data
     assert len(opened) == 1, "快取命中不該再查資料庫、再畫一次"
+
+
+def test_a_whole_group_opening_the_same_picture_draws_it_once(client, app_module, monkeypatch):
+    """訊息一出現，每台裝置同時來抓。店家的名額只有三個，也不能有人看到破圖。"""
+    from line_utils import images
+
+    real, drawn = images.render, []
+
+    def slow(*args, **kwargs):
+        drawn.append(1)
+        time.sleep(0.4)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(images, "render", slow)
+    opened = _count_connections(monkeypatch)
+    url, answers = _url("d20261122", issued=int(time.time())), []
+    devices = [threading.Thread(target=lambda: answers.append(app_module.app.test_client().get(url)))
+               for _ in range(8)]
+    [d.start() for d in devices]
+    [d.join() for d in devices]
+    assert [a.status_code for a in answers] == [200] * 8
+    assert len({a.data for a in answers}) == 1 and len(drawn) == 1 and len(opened) == 1
+
+
+def test_a_stuck_drawing_does_not_hold_everyone(client, monkeypatch):
+    import tenancy
+    from line_utils import images
+
+    monkeypatch.setattr(images, "_DRAW_WAIT_SECONDS", 0.1)
+    url = _url("d20261123", issued=int(time.time()))
+    with tenancy.use("shop-a"), images.drawing() as mine:
+        assert mine and client.get(url).status_code == 503
+    assert client.get(url).status_code == 200, "卡住的那個結束之後就恢復"
 
 
 def test_an_expired_url_is_gone_without_touching_the_database(client, monkeypatch, capsys):

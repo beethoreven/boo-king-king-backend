@@ -56,6 +56,9 @@ _ENABLED = os.environ.get("PUBLISH_INTRO", "on" if os.environ.get("RENDER") else
 
 TICKET_SECONDS = 120
 _TIMEOUT = (5, 20)            # 連線、等回應
+# 有人在等的時候（管理員存檔、場次整理、排程）整件事最多花多久。前端站不回應時，每個檔案
+# 都等滿的話要將近一分鐘；時間到了就先回，剩下的之後補（見 after_change）。
+WAIT_SECONDS = 15.0
 _RETRY_AFTER_SECONDS = 1.0
 # 一輪推完之後再比一次：推的途中有人存檔的話，那一份也要補上。
 _MAX_ROUNDS = 3
@@ -126,14 +129,27 @@ def enabled() -> bool:
     return _ENABLED and _site() is not None
 
 
-def _send(method: str, name: str, body: bytes) -> None:
+def _timeout(deadline: float | None) -> tuple[float, float]:
+    """下一個請求最多等多久。有期限的話不超過剩下的時間，已經到了就拋例外。"""
+    if deadline is None:
+        return _TIMEOUT
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PublishError("時間到了，剩下的之後再補")
+    return min(_TIMEOUT[0], left), min(_TIMEOUT[1], left)
+
+
+def _send(method: str, name: str, body: bytes, deadline: float | None) -> None:
     problem = ""
     for attempt in range(2):
         if attempt:
             time.sleep(_RETRY_AFTER_SECONDS)
+            if deadline is not None and time.monotonic() >= deadline:
+                break               # 沒時間再試，照第一次的原因回報
+        timeout = _timeout(deadline)
         try:
             r = requests.request(
-                method, f"{_site()}/_publish/{name}", data=body, timeout=_TIMEOUT, allow_redirects=False,
+                method, f"{_site()}/_publish/{name}", data=body, timeout=timeout, allow_redirects=False,
                 headers={"X-Publish-Ticket": ticket(method, name, body),
                          "Content-Type": "application/octet-stream"},
             )
@@ -146,18 +162,18 @@ def _send(method: str, name: str, body: bytes) -> None:
     raise PublishError(f"{method} {name}：{problem}")
 
 
-def _site_is_empty(have: dict[str, str]) -> bool:
+def _site_is_empty(have: dict[str, str], deadline: float | None) -> bool:
     """紀錄說放過了，前端站上卻沒有：換了一個新的站，或那邊的資料被清掉了。"""
     name = next((n for n in sorted(have) if n.startswith("intro/")), None)
     if name is None:
         return False
     try:
-        return requests.get(f"{_site()}/{name}", timeout=_TIMEOUT).status_code == 404
+        return requests.get(f"{_site()}/{name}", timeout=_timeout(deadline)).status_code == 404
     except requests.RequestException:
         return False
 
 
-def _round(conn, *, check_site: bool) -> int:
+def _round(conn, *, check_site: bool, deadline: float | None) -> int:
     """比對一次、補上差別，回傳動了幾個。每一句 SQL 之後都 commit：送出去的那幾秒不能
     留著開著的交易。"""
     with conn.cursor() as cur:
@@ -167,7 +183,7 @@ def _round(conn, *, check_site: bool) -> int:
         wanted = intro_db.public_objects(cur)
         have = published_db.fingerprints(cur)
         conn.commit()
-        if check_site and _site_is_empty(have):
+        if check_site and _site_is_empty(have, deadline):
             published_db.forget_all(cur)
             conn.commit()
             have = {}
@@ -182,37 +198,43 @@ def _round(conn, *, check_site: bool) -> int:
                 conn.commit()
                 if body is None:
                     continue        # 剛剛被換掉了，下一輪會看到新的
-            _send("PUT", name, body)
+            _send("PUT", name, body, deadline)
             published_db.mark(cur, name, wanted[name].fingerprint)
             conn.commit()
             changed += 1
         for name in sorted(set(have) - set(wanted)):
-            _send("DELETE", name, b"")
+            _send("DELETE", name, b"", deadline)
             published_db.forget(cur, name)
             conn.commit()
             changed += 1
     return changed
 
 
-def sync(*, check_site: bool = False) -> int:
+def sync(*, check_site: bool = False, within: float | None = WAIT_SECONDS) -> int:
     """把目前這家店該公開的都放上去，回傳動了幾個檔案。失敗拋例外（下一次會接著補）。
 
-    ★ 鎖是連線層級的，連線關掉就放開，行程中途死掉也不會卡住。
+    within 是最多花幾秒，None 是不限（沒有人在等的時候）。放好的每一個當場就記下來，
+    時間到了也不會白做。
+
+    ★ 鎖是連線層級的，連線關掉就放開，行程中途死掉也不會卡住。因此資料庫一定要用直連的
+      端點：經過 -pooler 的話，連線關掉時鎖不會跟著放開。
     """
     if not enabled():
         return 0
     total = 0
+    deadline = None if within is None else time.monotonic() + within
     with pool.connection() as conn:
         try:
             with conn.cursor() as cur:
-                cur.execute("SET LOCAL lock_timeout = '20s'")
+                cur.execute("SELECT set_config('lock_timeout', %s, true)",
+                            (f"{20_000 if within is None else int(within * 1000)}ms",))
                 cur.execute("SELECT pg_advisory_lock(hashtext('boo-king-king:publish'))")
             conn.commit()
         except psycopg.errors.LockNotAvailable:
             conn.rollback()
             raise PublishError("另一個更新還在進行") from None
         for n in range(_MAX_ROUNDS):
-            changed = _round(conn, check_site=check_site and n == 0)
+            changed = _round(conn, check_site=check_site and n == 0, deadline=deadline)
             total += changed
             if not changed:
                 break
@@ -221,14 +243,14 @@ def sync(*, check_site: bool = False) -> int:
     return total
 
 
-def after_change(*, check_site: bool = False) -> bool:
+def after_change(*, check_site: bool = False, within: float | None = WAIT_SECONDS) -> bool:
     """改了會公開的東西、commit 之後呼叫。回傳前端站是不是已經是最新的。
 
     ★ 失敗不拋：店家的修改已經存好了，差的只是前端站晚一點更新（下一次存檔、重新啟動或
       每日批次會補上）。畫面看這個回傳值決定要不要說一聲。
     """
     try:
-        sync(check_site=check_site)
+        sync(check_site=check_site, within=within)
         return True
     except Exception as exc:  # noqa: BLE001 - 見上面
         reason = f"{type(exc).__name__}：{redact_secrets(str(exc))}"
@@ -250,7 +272,7 @@ def _boot_sync() -> None:
         failed = []
         for tenant in waiting:
             with tenancy.use(tenant):
-                if not after_change(check_site=True):
+                if not after_change(check_site=True, within=None):
                     failed.append(tenant)
         waiting = failed
         if not waiting:
