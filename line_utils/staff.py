@@ -17,6 +17,7 @@ bot 只有綁定過 LINE 的店家人員能用，但任何人加了好友都能�
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,8 @@ import tenancy
 from auth_utils.user_status import active_sql
 from db import line_template
 from db.connection import pool
+
+log = logging.getLogger(__name__)
 
 REFRESH_SECONDS = 600.0
 REFRESHES_PER_DAY = 10
@@ -51,8 +54,22 @@ _known = tenancy.PerTenant(_Known)
 _replies = tenancy.PerTenant(ip_limit.Limiter)
 
 
-def refresh(cur) -> None:
-    """用手上的連線重讀名單。只讀，失敗就讓呼叫端照它自己的規則處理。"""
+def refresh_after(conn) -> None:
+    """店家人員的指令處理完之後，用同一條連線順手更新名單。
+
+    ★ 呼叫端要先 commit，而且這裡的失敗只記 log：場次已經訂好了，不能因為名單讀不出來
+      （例如有人把那句回覆的大括號改壞了）就連訂好的一起回捲。
+    """
+    try:
+        with conn.cursor() as cur:
+            _load(cur)
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001 - 見上面
+        conn.rollback()
+        log.warning("LINE 店家人員名單更新失敗：%s", exc)
+
+
+def _load(cur) -> None:
     from line_utils import handler      # handler 也要用 db.bookings，放在這裡避免繞成一圈
 
     cur.execute(
@@ -89,7 +106,7 @@ def denial(sender: str | None) -> str | None:
         return None
     if _may_reload():
         with pool.connection() as conn, conn.cursor() as cur:
-            refresh(cur)
+            _load(cur)
         if sender and sender in state.ids:
             return None
     return "" if too_often(sender) else state.denied_text

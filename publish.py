@@ -161,6 +161,9 @@ def _round(conn, *, check_site: bool) -> int:
     """比對一次、補上差別，回傳動了幾個。每一句 SQL 之後都 commit：送出去的那幾秒不能
     留著開著的交易。"""
     with conn.cursor() as cur:
+        # 內容與圖片是分好幾句讀的。同一個快照裡讀，才不會內容寫著第 3 版的圖、清單裡卻
+        # 只有剛換上的第 4 版。
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         wanted = intro_db.public_objects(cur)
         have = published_db.fingerprints(cur)
         conn.commit()

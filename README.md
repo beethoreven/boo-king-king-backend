@@ -195,7 +195,7 @@ boo-king-king/                 ← meta repo（不部署）
 - **Neon 免費方案的用量取決於營業時段內最長的無人存取間隔。** Neon 閒置 5 分鐘就讓 compute 休眠：間隔常常超過 5 分鐘的話用量很寬鬆，沒超過的話會一路醒著、貼著每月上限。`GET /v/<店家識別>/internal/idle-gap-stats`（要帶 `X-Job-Token`）回報量到的間隔；量測只存在記憶體，寫資料庫會讓 compute 一直醒著，破壞要量的東西。
 - **共用服務一次部署、一次改環境變數，會同時影響所有正式店家**（改環境變數會重新啟動服務，所有店家斷線幾十秒）。
 - **行程重啟會掉還沒寄出的信。** 寄送走的是行程內的背景執行緒，不是外部工作佇列。以通知這個用途可以接受：掉一封的後果是有人晚點才知道，不是資料錯。★ 哪天通知變成不能掉的東西（例如寄付款連結），這個取捨要重新做。
-- **Brevo 免費方案每天 300 封，所有店共用。**每家店自己一天的上限在 `functions` 表的 `mail_max_per_day`（預設 100，一封信寄給三個人算三封）。寄送結果只看得到 `/internal/idle-gap-stats` 的 `notifications` 欄位（`sent` / `failed` / `dropped` / `over_quota` / `queued`）。
+- **Brevo 免費方案每天 300 封，所有店共用。**每家店自己一天的上限在 `functions` 表的 `mail_max_per_day`（預設 200，一封信寄給三個人算三封）。寄送結果只看得到 `/internal/idle-gap-stats` 的 `notifications` 欄位（`sent` / `failed` / `dropped` / `over_quota` / `queued`）。
 
 ---
 
@@ -550,7 +550,7 @@ After generating the lock files, confirm every package has a ready-made build fo
 - **Neon free-plan usage depends on the longest gap between accesses during business hours.** Neon suspends compute after 5 idle minutes: if gaps often exceed 5 minutes usage stays comfortable; if not, compute stays awake all day and runs close to the monthly cap. `GET /v/<venue id>/internal/idle-gap-stats` (requires `X-Job-Token`) reports the measured gaps; the measurements live only in memory, since writing them to the database would keep compute awake and destroy what is being measured.
 - **On the shared service, one deploy or one environment-variable change affects every live venue at once** (changing environment variables restarts the service, dropping every venue for tens of seconds).
 - **A process restart loses emails not yet sent.** Sending runs on an in-process background thread, not an external job queue. For notifications that is acceptable: losing one means someone learns a little later, not that data is wrong. ★ If notifications ever become something that must not be lost (payment links, say), this trade-off has to be revisited.
-- **Brevo's free plan allows 300 emails a day, shared by every venue.** Each venue's own daily cap is `mail_max_per_day` in the `functions` table (100 by default; one email to three people counts as three). Delivery results are only visible in the `notifications` field of `/internal/idle-gap-stats` (`sent` / `failed` / `dropped` / `over_quota` / `queued`).
+- **Brevo's free plan allows 300 emails a day, shared by every venue.** Each venue's own daily cap is `mail_max_per_day` in the `functions` table (200 by default; one email to three people counts as three). Delivery results are only visible in the `notifications` field of `/internal/idle-gap-stats` (`sent` / `failed` / `dropped` / `over_quota` / `queued`).
 
 ---
 

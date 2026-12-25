@@ -65,7 +65,7 @@ MAX_FULL_DECODE_PIXELS = 16_000_000
 
 # 同時只轉一張。等不到就請店家再試一次，不要讓請求一直排著。
 _converting = threading.Lock()
-_CONVERT_WAIT_SECONDS = 15
+_CONVERT_WAIT_SECONDS = 30
 
 # 收哪幾種格式。手機的 HEIC 不在裡面：Pillow 沒有外掛讀不了，而 iPhone 從
 # 網頁上傳照片時本來就會轉成 JPEG。

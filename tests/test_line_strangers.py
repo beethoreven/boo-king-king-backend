@@ -108,3 +108,34 @@ def test_someone_just_bound_gets_in_after_the_list_is_reread(line, monkeypatch):
     finally:
         with psycopg.connect(line.url) as conn:
             conn.execute("DELETE FROM users WHERE email = 'newgm@shop.test'")
+
+
+def test_a_broken_reply_text_does_not_undo_what_staff_just_did(line, monkeypatch, caplog):
+    """「沒有權限」那句被改壞了：店家人員的指令照樣做完，只是名單這次沒更新。"""
+    from db import line_template
+    from line_utils import handler, staff
+
+    line.say("哈囉", "U-stranger")
+
+    def rename(cur, *_a, **_k):
+        cur.execute("UPDATE users SET name = '改過了' WHERE id = 1")
+        return "好", None
+
+    real = line_template.render
+
+    def broken(cur, key, **values):
+        if key == "no_permission":
+            raise line_template.LineTemplateError("展不開")
+        return real(cur, key, **values)
+
+    monkeypatch.setattr(handler, "handle_command", rename)
+    monkeypatch.setattr(staff.line_template, "render", broken)
+    try:
+        line.say("2026/8行事曆", STAFF)
+        assert line.replies[-1] == "好"
+        with psycopg.connect(line.url) as conn:
+            assert conn.execute("SELECT name FROM users WHERE id = 1").fetchone()[0] == "改過了"
+        assert "名單更新失敗" in caplog.text
+    finally:
+        with psycopg.connect(line.url) as conn:
+            conn.execute("UPDATE users SET name = 'A管理員' WHERE id = 1")

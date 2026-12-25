@@ -586,8 +586,8 @@ def _handle_line_event(event: dict) -> None:
                     cur, text, event["webhookEventId"], sender=sender
                 )
                 outbox = _after_line_booking(cur, result, sender)
-                line_staff.refresh(cur)
             conn.commit()
+            line_staff.refresh_after(conn)
         if reply_token:
             line_client.reply(reply_token, _line_messages(reply))
         notify_events.send(outbox)
@@ -605,8 +605,8 @@ def _handle_line_event(event: dict) -> None:
         with conn.cursor() as cur:
             reply, result = line_handler.handle_group_message(cur, event)
             outbox = _after_line_booking(cur, result, source.get("userId"))
-            line_staff.refresh(cur)
         conn.commit()
+        line_staff.refresh_after(conn)
 
     if reply_token:
         line_client.reply(reply_token, _line_messages(reply))

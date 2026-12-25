@@ -633,7 +633,7 @@ def _ensure_functions(cur) -> None:
              '同一位玩家一小時內最多建立幾筆預約。店家人員與後台代訂不受限'),
             ('booking_max_days',    '90',
              '玩家最遠可以訂到幾天後。店家人員與後台代訂不受限'),
-            ('mail_max_per_day',    '100',
+            ('mail_max_per_day',    '200',
              '這家店一天最多寄幾封通知信（寄給三個人算三封），超過的當天不寄')
         ON CONFLICT (key) DO NOTHING
         """
