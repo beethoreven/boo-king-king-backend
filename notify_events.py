@@ -24,7 +24,7 @@ from __future__ import annotations
 import functools
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 import notifications as nf
 from db import busy, functions, line_template
@@ -34,6 +34,10 @@ from line_utils import handler as line_handler
 log = logging.getLogger(__name__)
 
 _WEEKDAY = "一二三四五六日"
+
+# 信裡的時間一律是台灣時間。伺服器與資料庫連線的時區是 UTC，直接格式化會差 8 小時。
+# 台灣是固定的 UTC+8、沒有日光節約。
+_TAIPEI = timezone(timedelta(hours=8))
 
 
 def _guarded(is_on):
@@ -502,6 +506,7 @@ def _until_text(until) -> tuple[str, str]:
     """(完整, 主旨用的短版)。until 是 None 代表無限期。"""
     if until is None:
         return "無解除期限（需管理員手動解除）", "（無期限）"
+    until = until.astimezone(_TAIPEI)
     # 主旨同樣帶年份，理由與 session_text 相同——同一套規則，不要一封有
     # 一封沒有。
     return (
@@ -540,7 +545,7 @@ def on_abuse(cur, user_id: int, kind: str, outcome: dict):
             **base, "until": until, "until_short": until_short,
         })
 
-    now = datetime.now()
+    now = datetime.now(_TAIPEI)
     return nf.build(cur, "abuse_point", to, {
         **base,
         "added": outcome["added"],

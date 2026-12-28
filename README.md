@@ -126,17 +126,24 @@ boo-king-king/                 ← meta repo（不部署）
 
 ### 通知信：寄不出去也不能影響預約
 
-五封信，寄的時機與收件人都寫死在規則裡，不需要介面設定：
+十封信，寄的時機與收件人都寫死在規則裡，不需要介面設定：
 
 | 代號 | 主旨前綴 | 什麼時候寄 | 寄給誰 |
 |---|---|---|---|
 | `gm_assigned` | 【指定通知】 | 某人這次新被指定為主持人 | 那位主持人（一人一封） |
+| `gm_reconfirm` | 【重新確認】 | 場次從別的狀態改回 `gm_confirm`，主持人的確認全部取消 | 原本就指定的主持人（一人一封） |
 | `admin_reviewed` | 【場次確認通知】 | 狀態轉成 `gm_reviewed`（主持人全數確認） | 全部管理員 |
 | `player_booked` | 【預約成功】 | 狀態轉成 `booked` | 預訂的玩家 |
+| `admin_booked` | 【場次成立通知】 | 狀態轉成 `booked` | 全部管理員 |
+| `busy_day_set` | 【忙碌日提醒】 | 已經有場次的日子被設成店家忙碌日 | 全部管理員 |
+| `busy_day_booking` | 【忙碌日提醒】 | 店家忙碌日被排進場次（新增，或改期到那一天） | 全部管理員 |
+| `busy_day_gm` | 【忙碌日提醒】 | 同上 | 被指定的主持人（一人一封） |
 | `abuse_point` | 【異常行為通知】 | 有人被記點，但還沒到停權門檻 | 全部管理員 |
 | `abuse_banned` | 【停權通知】 | 有人因記點被自動停權 | 全部管理員 |
 
-跨過停權門檻的那一次只發 `abuse_banned`、不發 `abuse_point`：同一個事件寄兩封講同一件事的信，只是製造兩倍的信。
+跨過停權門檻的那一次只發 `abuse_banned`、不發 `abuse_point`：同一個事件寄兩封講同一件事的信，只是製造兩倍的信。只有一位主持人的店不寄 `gm_assigned` 與 `busy_day_gm`：主持人就是店主本人，他已經收到給管理員的那一封。
+
+信裡的日期與時間一律是台灣時間。伺服器與資料庫連線的時區是 UTC，格式化之前要先換。
 
 寄信的第一原則是失敗不能影響主要流程，所以三件事一起成立：組信在交易裡、送出在 commit 之後、實際的 HTTP 呼叫在背景執行緒。順序反過來的話，一筆最後被回捲的預約會留下一封「預約成功」的信，而信收不回來。
 
@@ -481,17 +488,24 @@ The rules are documented at the top of `admin_utils/audit.py`.
 
 ### Notification Emails: Failing to Send Must Not Affect a Booking
 
-Five emails, whose timing and recipients are fixed in code — no settings screen needed:
+Ten emails, whose timing and recipients are fixed in code — no settings screen needed:
 
 | Code | Subject prefix | Sent when | Sent to |
 |---|---|---|---|
 | `gm_assigned` | 【指定通知】 (assignment) | Someone is newly assigned as game master | That game master (one email each) |
+| `gm_reconfirm` | 【重新確認】 (confirm again) | A session is moved back to `gm_confirm`, which clears every confirmation | The game masters already assigned (one email each) |
 | `admin_reviewed` | 【場次確認通知】 (session confirmed) | Status becomes `gm_reviewed` (every game master confirmed) | All admins |
 | `player_booked` | 【預約成功】 (booking confirmed) | Status becomes `booked` | The booking player |
+| `admin_booked` | 【場次成立通知】 (session booked) | Status becomes `booked` | All admins |
+| `busy_day_set` | 【忙碌日提醒】 (busy day) | A day that already has sessions is marked as a venue busy day | All admins |
+| `busy_day_booking` | 【忙碌日提醒】 (busy day) | A session lands on a venue busy day (created, or moved there) | All admins |
+| `busy_day_gm` | 【忙碌日提醒】 (busy day) | Same as above | The assigned game masters (one email each) |
 | `abuse_point` | 【異常行為通知】 (abuse notice) | Someone earns points but has not reached a suspension | All admins |
 | `abuse_banned` | 【停權通知】 (suspension notice) | Someone is suspended automatically for points | All admins |
 
-Crossing the suspension threshold sends only `abuse_banned`, not `abuse_point`: two emails about the same event only double the mail.
+Crossing the suspension threshold sends only `abuse_banned`, not `abuse_point`: two emails about the same event only double the mail. Venues with a single game master skip `gm_assigned` and `busy_day_gm`: the game master is the owner, who already gets the admin copy.
+
+Dates and times in emails are always Taiwan time. The server and the database session run in UTC, so convert before formatting.
 
 The first rule of sending is that failure must not affect the main flow, so three things hold together: the email is composed inside the transaction, sent after the commit, and the actual HTTP call happens on a background thread. In the other order, a booking that is finally rolled back would leave behind a "booking confirmed" email — and an email cannot be recalled.
 

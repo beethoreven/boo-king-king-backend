@@ -79,7 +79,8 @@ def site(app_module, tokens, pg_cluster, monkeypatch):
 
     def clean():
         with psycopg.connect(url) as conn:
-            conn.execute("UPDATE mmg SET status = 'active', intro_synopsis = NULL, cover_image = NULL WHERE id = 1")
+            conn.execute("UPDATE mmg SET status = 'active', period = 4, intro_synopsis = NULL, "
+                         "cover_image = NULL WHERE id = 1")
             conn.execute("DELETE FROM mmg_character")
             conn.execute("DELETE FROM published_object")
 

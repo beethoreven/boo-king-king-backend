@@ -39,3 +39,16 @@ def effective_status_sql(alias: str = "") -> str:
 def active_sql(alias: str = "") -> str:
     """WHERE 用的條件：這個人現在算不算啟用。"""
     return f"({effective_status_sql(alias)} = 'active')"
+
+
+def is_last_active_admin(cur, user_id: int) -> bool:
+    """這個人是不是店裡唯一一位啟用中的管理員。
+
+    他不見了（降級、停用、停權、刪除帳號）之後，沒有人進得了管理員介面，也就沒有人能把
+    誰改回管理員，只能直接改資料庫。
+
+    ★ 把這幾列鎖到交易結束。兩位管理員同時把自己降級時，後到的那一個要等前一個做完、
+      看到他的結果，不然兩邊都會以為還有另一位。
+    """
+    cur.execute(f"SELECT id FROM users WHERE role = 1 AND {active_sql()} ORDER BY id FOR UPDATE")
+    return [row[0] for row in cur.fetchall()] == [user_id]

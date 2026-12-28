@@ -68,6 +68,9 @@ class BookingResult:
 # 改——國定假日、補班日只有店家自己知道，系統只認得週六日。
 
 DAY_TYPES = ("weekday", "holiday")
+
+# 售價與訂金最多 7 位數。再大就是多打了幾個零，資料表的整數欄位也裝不下更多位。
+MONEY_MAX = 9_999_999
 DAY_TYPE_LABEL = {"weekday": "平日", "holiday": "假日"}
 
 # 一筆預約「該收多少訂金」。用在查詢裡，需要 booking_record 別名 b、
@@ -967,13 +970,18 @@ def create_booking(
             f"（最多 {capacity} 組）",
             reason=REASON_SAME_TIME,
         )
+    # ★ created_at 要寫入當下的時間，不用欄位預設的 now()：now() 是交易開始的時間，而序位照
+    #   created_at 排。幾個人同時搶時，先開始卻比較晚輪到的那一筆會排到已經訂到的人前面，
+    #   每個人收到的都是「第 1 序位」。這裡在 _lock_slot 裡，先寫入的時間一定比較早。
     cur.execute(
         """
         INSERT INTO booking_record
             (mmg_id, player_id, session_date, session_time, day_type, status,
              gm1_user_id, gm1_confirmed, gm2_user_id, gm2_confirmed,
-             gm3_user_id, gm3_confirmed, gm4_user_id, gm4_confirmed, request_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             gm3_user_id, gm3_confirmed, gm4_user_id, gm4_confirmed, request_id,
+             created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                clock_timestamp())
         ON CONFLICT (request_id) DO NOTHING
         RETURNING id
         """,

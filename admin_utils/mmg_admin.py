@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from auth_utils.user_status import active_sql
 from db import functions, slot_cache
-from db.bookings import BookingError, instant_booking
+from db.bookings import MONEY_MAX, BookingError, instant_booking
 
 # 台北是固定的 UTC+8，沒有日光節約，所以不需要 zoneinfo（那在某些精簡的
 # 部署環境沒有時區資料庫可讀）。全系統一律以台北時間解讀日期。
@@ -48,7 +48,7 @@ MONEY_LABEL = {
 
 
 def _money(data: dict, key: str) -> int | None:
-    """取出一個金額：空（沒設定）或 0 以上的整數。
+    """取出一個金額：空（沒設定）或 0 以上、最多 7 位數的整數。
 
     ★ 空與 0 是兩件事：0 是「免訂金」，空是「沒設定」——訂金空著的日子
       類型不能開放（見 db/bookings.py 的 check_deposit_coverage）。所以
@@ -58,9 +58,28 @@ def _money(data: dict, key: str) -> int | None:
     if value is None:
         return None
     # bool 是 int 的子類別，JSON 的 true 會混進來變成 1。
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise BookingError(f"{MONEY_LABEL[key]}必須是 0 以上的整數，或留空")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MONEY_MAX:
+        raise BookingError(f"{MONEY_LABEL[key]}必須是 0 以上、最多 7 位數的整數，或留空")
     return value
+
+
+HOURS_LABEL = {"period": "時長", "ready_time_cost": "佈置時間", "reset_time_cost": "還原時間"}
+
+
+def _hours(data: dict, key: str, default: float | None = None) -> float:
+    """取出一段時間（小時），算到小數點後一位。時長要大於 0，佈置與還原可以是 0。
+
+    ★ 三個都不能空：撞期看的是「開場減佈置」到「開場加時長加還原」這一段
+      （db/bookings.py 的 _OCCUPY_START、_OCCUPY_END），其中一個是空的，整段就是空的，
+      同一位主持人、同一間包廂在同一個時間會排得進兩場，場次也永遠不會標成已結束。
+    ★ 先取到小數一位再比範圍：欄位只放得下兩位整數，99.96 存進去會變成 100，寫不進去。
+    """
+    value = data.get(key, default)
+    positive = key == "period"
+    hours = None if isinstance(value, bool) or not isinstance(value, (int, float)) else round(value, 1)
+    if hours is None or not 0 <= hours < 100 or (positive and hours == 0):
+        raise BookingError(f"{HOURS_LABEL[key]}必須填{'大於 0' if positive else ' 0 以上'}、小於 100 的小時數")
+    return hours
 
 
 def _capacity(cur, data: dict, default: int | None = None) -> int:
@@ -338,9 +357,9 @@ def update(cur, mmg_id: int, data: dict) -> bool:
     new = {
         "name": data["name"].strip(),
         "url": (data.get("url") or "").strip() or None,
-        "period": data.get("period"),
-        "ready_time_cost": data.get("ready_time_cost"),
-        "reset_time_cost": data.get("reset_time_cost"),
+        "period": _hours(data, "period"),
+        "ready_time_cost": _hours(data, "ready_time_cost"),
+        "reset_time_cost": _hours(data, "reset_time_cost"),
         "price": _money(data, "price"),
         "booking_cost": _money(data, "booking_cost"),
         # ★ 假日的兩個「沒送」就保留現值，不是清空。還沒更新的舊前端不知道
@@ -467,8 +486,8 @@ def create(cur, data: dict) -> int:
         """,
         (
             data["name"].strip(), (data.get("url") or "").strip() or None,
-            data.get("period"),
-            data.get("ready_time_cost", 0.5), data.get("reset_time_cost", 0.5),
+            _hours(data, "period"),
+            _hours(data, "ready_time_cost", 0.5), _hours(data, "reset_time_cost", 0.5),
             price, price_holiday, cost, cost_holiday,
             data.get("players"), _extra_note(data),
             _capacity(cur, data, default=3), data.get("status", "active"),

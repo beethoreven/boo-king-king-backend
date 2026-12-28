@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import re
+
 from auth_utils import guard, sessions, whitelist
 from auth_utils.contact import LABELS
-from auth_utils.user_status import effective_status_sql
+from auth_utils.user_status import effective_status_sql, is_last_active_admin
 from db import roles
 from db.bookings import BookingError
 
@@ -42,6 +44,23 @@ def _check_lengths(data: dict) -> None:
     for key, label in LABELS.items():
         if len(str(data.get(key) or "").strip()) > CONTACT_MAX:
             raise BookingError(f"{label}最多 {CONTACT_MAX} 個字")
+
+
+# 只看大概的樣子，擋的是打錯。這個信箱能不能用，要等對方用它的 Google 帳號登入才知道。
+_EMAIL_SHAPE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def _email(cur, data: dict, *, user_id: int | None = None) -> str:
+    """取出登入用的 email：必填、像信箱、不能跟別人重複。user_id 是正在修改的那一位。"""
+    email = (data.get("email") or "").strip().lower()
+    if not email:
+        raise BookingError("email 不能空白")
+    if not _EMAIL_SHAPE.fullmatch(email):
+        raise BookingError(f"「{email}」不是信箱的格式")
+    cur.execute("SELECT 1 FROM users WHERE lower(email) = %s AND id IS DISTINCT FROM %s", (email, user_id))
+    if cur.fetchone():
+        raise BookingError(f"email {email} 已經存在")
+    return email
 
 
 def _row_to_dict(cur, row) -> dict:
@@ -89,9 +108,7 @@ def update(cur, user_id: int, data: dict) -> bool:
         raise BookingError(f"使用者 id={user_id} 不存在")
 
     _check_lengths(data)
-    email = (data.get("email") or "").strip().lower()
-    if not email:
-        raise BookingError("email 不能空白")
+    email = _email(cur, data, user_id=user_id)
     # 合法的角色由 roles 表決定，不寫死。往 roles 加一列新角色就會自動被
     # 接受——不用回來改這裡（漏改的症狀是「資料庫說可以、程式說不行」）。
     if data.get("role") not in roles.all_roles(cur):
@@ -109,6 +126,8 @@ def update(cur, user_id: int, data: dict) -> bool:
     }
     if all(new[k] == current[k] for k in EDITABLE):
         return False
+    if (new["role"], new["status"]) != (1, "active") and is_last_active_admin(cur, user_id):
+        raise BookingError("他是唯一一位啟用中的管理員，不能降級、停用或停權。請先讓另一個人成為管理員")
 
     cur.execute(
         "UPDATE users SET email = %s, name = %s, role = %s, status = %s, "
@@ -210,17 +229,14 @@ def create(cur, data: dict) -> int:
     或要直接指定角色的情況。
     """
     _check_lengths(data)
-    email = (data.get("email") or "").strip().lower()
-    if not email:
-        raise BookingError("email 不能空白")
+    email = _email(cur, data)
     # 合法的角色由 roles 表決定，不寫死。往 roles 加一列新角色就會自動被
     # 接受——不用回來改這裡（漏改的症狀是「資料庫說可以、程式說不行」）。
     if data.get("role") not in roles.all_roles(cur):
         raise BookingError(f"未知的角色「{data.get('role')}」")
-
-    cur.execute("SELECT 1 FROM users WHERE lower(email) = %s", (email,))
-    if cur.fetchone():
-        raise BookingError(f"email {email} 已經存在")
+    status = data.get("status", "active")
+    if status not in SELECTABLE_STATUSES:
+        raise BookingError(f"未知的狀態「{status}」")
 
     cur.execute(
         "INSERT INTO users (email, name, role, status, line_id, phone) "
@@ -229,7 +245,7 @@ def create(cur, data: dict) -> int:
             email,
             (data.get("name") or "").strip() or None,
             data["role"],
-            data.get("status", "active"),
+            status,
             (data.get("line_id") or "").strip() or None,
             (data.get("phone") or "").strip() or None,
         ),

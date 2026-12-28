@@ -186,7 +186,7 @@ def _seed(store: str, url: str, *, users, sessions, mmg_name, site_name, gm_mode
             tokens[label] = sessions_mod.create_session(cur, email)
         cur.execute("SELECT count(*) FROM mmg")
         if cur.fetchone()[0] == 0:
-            cur.execute("INSERT INTO mmg (name) VALUES (%s)", (mmg_name,))
+            cur.execute("INSERT INTO mmg (name, period) VALUES (%s, 4)", (mmg_name,))
         cur.execute("UPDATE settings SET value = %s WHERE key = 'site_name'", (site_name,))
         # 必填設定（notifications.REQUIRED_SETTINGS）沒有預設值，不填的話這家店一封信都不寄。
         # 寄件人名稱刻意跟店名不同，測試才分得出寄件人名稱是從哪一欄來的。

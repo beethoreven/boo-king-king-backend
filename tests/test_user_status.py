@@ -29,7 +29,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "每週排程把已到期的停權寫回資料庫（decay_points）。它要找的正是"
         "「欄位還寫 banned、事實已經是 active」的那些列。"
     ),
-    ("db/mmg.py", "status = 'active'"): "mmg（劇本）的上架狀態，不是 users。",
     ("db/listing.py", "status = 'active'"): "mmg（劇本）的上架狀態，不是 users。",
 }
 

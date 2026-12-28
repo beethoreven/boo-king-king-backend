@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from auth_utils import whitelist
 from auth_utils.contact import CONTACT_FIELDS, ContactInvalid, text, validate
+from auth_utils.user_status import is_last_active_admin
 from db import slot_cache
 
 
@@ -53,8 +54,12 @@ def update(cur, user_id: int, data: dict) -> dict:
     return user
 
 
-class HasActiveBookings(Exception):
-    """還有已成立的場次，不能刪帳號。"""
+class DeleteRefused(Exception):
+    """現在不能刪帳號。訊息是給使用者看的，code 給前端分辨。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 def delete_self(cur, user_id: int) -> int:
@@ -75,7 +80,21 @@ def delete_self(cur, user_id: int) -> int:
         (user_id,),
     )
     if cur.fetchone()[0] > 0:
-        raise HasActiveBookings
+        raise DeleteRefused("has_active_bookings",
+                            "你尚有未進行的場次，請與店家聯繫，或場次結束後再刪除")
+
+    # 指定給他主持的也一樣：人走了，那幾場就沒有人帶，而排班畫面上看不出來。
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM booking_record "
+        " WHERE %s IN (gm1_user_id, gm2_user_id, gm3_user_id, gm4_user_id) "
+        "   AND status NOT IN ('ended', 'cancelled'))",
+        (user_id,),
+    )
+    if cur.fetchone()[0]:
+        raise DeleteRefused("has_gm_sessions",
+                            "還有場次指定由你主持，請先找管理員改派，或等場次結束後再刪除")
+    if is_last_active_admin(cur, user_id):
+        raise DeleteRefused("last_admin", "你是唯一一位管理員，請先讓另一個人成為管理員")
 
     cur.execute(
         "UPDATE booking_record SET status = 'cancelled' "

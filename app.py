@@ -30,9 +30,8 @@ from flask_cors import CORS  # noqa: E402
 import tenancy  # noqa: E402
 
 from auth_utils import burst, contact, guard, profile, sessions, whitelist  # noqa: E402
-from auth_utils.decorators import admin_display_name, require_auth, require_role  # noqa: E402
+from auth_utils.decorators import admin_display_name, log_incident, require_auth, require_role  # noqa: E402
 from auth_utils.google_auth import extract_bearer_token, verify_google_id_token  # noqa: E402
-from auth_utils.user_status import effective_status_sql  # noqa: E402
 from admin_utils import audit, bookings_admin, cover_image, mmg_admin, users_admin  # noqa: E402
 import jobs  # noqa: E402
 from db import bookings as bookings_db
@@ -397,36 +396,11 @@ def bad_request(message: str):
       那些都是真人在正常操作中會遇到的，一律用 jsonify(...), 400。
       混在一起數的話，一個手機號碼打錯三次的客人會被當成攻擊者。
     """
-    if getattr(g, "user", None):
-        _record_bad_request(g.user, message)
+    # 管理員不記點，理由同速率限制（見 auth_utils/decorators.py）。
+    user = getattr(g, "user", None)
+    if user and user["role"] > 1:
+        log_incident(user, guard.KIND_BAD_REQUEST, message)
     return jsonify({"error": message}), 400
-
-
-def _record_bad_request(user: dict, message: str) -> None:
-    # 管理員不記點，理由同速率限制（見 decorators.py）。
-    if user.get("role", 3) <= 1:
-        return
-    kind = guard.KIND_BAD_REQUEST
-    # 同一個人一直送的話，不是每一次都開連線寫（見 auth_utils/burst.py）。
-    if burst.absorb("abuse_log", user["id"], kind, {"path": request.path, "detail": message}):
-        return
-    try:
-        with pool.connection() as conn:
-            burst.flush(conn)
-            with conn.cursor() as cur:
-                # record() 內部會在「開了新的一列」時自動加點，點數到門檻
-                # 就把狀態改成 banned（見 auth_utils/guard.py）。這裡負責
-                # 善後：把人踢下線、清權限快取。
-                #
-                # 那兩件事不放進 guard 是因為循環相依——sessions 與
-                # whitelist 都會 import guard。
-                before = user.get("status")
-                _outcome, row_id = guard.record(cur, user["id"], kind, request.path, message)
-                _revoke_if_banned(cur, user["id"], user["email"], before)
-                conn.commit()
-        burst.opened("abuse_log", user["id"], kind, row_id)
-    except Exception:  # noqa: BLE001 - 觀測失敗不該影響主要流程
-        burst.failed("abuse_log", user["id"], kind)
 
 
 def _audit(cur, action: str, target=None) -> None:
@@ -435,23 +409,6 @@ def _audit(cur, action: str, target=None) -> None:
     ★ 放在所有可能提早回錯誤的檢查之後、commit 之前（理由見 admin_utils/audit.py）。
     """
     audit.record(cur, g.user["id"], action, target)
-
-
-def _revoke_if_banned(cur, user_id: int, email: str, before_status: str | None) -> None:
-    """剛剛那次記點如果導致停權，把人踢下線並清掉權限快取。
-
-    ★ 兩件事一定要一起做：只刪 session 的話，對方可以
-      立刻重新登入——/auth/login 走的是同一支帶快取的權限查詢，命中時仍然
-      回「active」，於是又拿到新 session、繞回原點。
-    """
-    # 讀當下生效的狀態，跟 before_status（來自 whitelist）同一把尺。讀欄位的話，
-    # 停權早已到期的人隨便一次記點都會被當成「剛被停權」踢下線。
-    cur.execute(f"SELECT {effective_status_sql()} FROM users WHERE id = %s", (user_id,))
-    row = cur.fetchone()
-    if row is None or row[0] != "banned" or before_status == "banned":
-        return
-    sessions.delete_sessions_for_email(cur, email)
-    whitelist.invalidate(email)
 
 
 @app.get("/api/health")
@@ -1078,6 +1035,7 @@ def register():
             # 帳號有了主人：同一個 email 名下別的 Google 帳號登入的 session 撤銷
             # （理由見 auth_utils/sessions.py 的「帳號有了主人之後」）。
             sessions.revoke_others_after_register(cur, email, google_sub, keep=token)
+            has_contact = profile.has_complete_contact(profile.get(cur, user["id"]))
             conn.commit()
 
     return jsonify({
@@ -1086,6 +1044,8 @@ def register():
         "role": user["role"],
         "is_admin": user["role"] == 1,
         "registered": True,
+        # 前端拿它決定能不能預約，跟 /auth/login、/auth/status 給一樣的。
+        "has_contact": has_contact,
     }), 201
 
 
@@ -1125,17 +1085,14 @@ def update_profile():
 @app.post("/api/profile/delete")
 @require_auth
 def delete_profile():
-    """刪除自己的帳號。還有已成立的場次就拒絕。"""
+    """刪除自己的帳號。現在不能刪的情況見 profile.delete_self。"""
     with pool.connection() as conn:
         with conn.cursor() as cur:
             try:
                 cancelled = profile.delete_self(cur, g.user["id"])
-            except profile.HasActiveBookings:
+            except profile.DeleteRefused as exc:
                 conn.rollback()
-                return jsonify({
-                    "error": "你尚有未進行的場次，請與店家聯繫，或場次結束後再刪除",
-                    "code": "has_active_bookings",
-                }), 409
+                return jsonify({"error": str(exc), "code": exc.code}), 409
             # 帳號沒了，手上那張憑證也不該還能用。
             sessions.delete_sessions_for_email(cur, g.user["email"])
             conn.commit()
@@ -2683,6 +2640,7 @@ def admin_bookings_date(d: str):
 def admin_create_booking(cur, body):
     """管理員手動建立場次。日期時間在這裡就解析成 date/time 物件，
     底下的 create/update 都以物件比對，不處理字串。"""
+    bookings_admin.require_filled(body)
     d, t = _parse_slot(body)
     body = {**body, "session_date": d, "session_time": t}
     notices: list[str] = []
@@ -2701,14 +2659,10 @@ def admin_create_booking(cur, body):
 @require_role(1, action="booking.update")
 @_admin_write
 def admin_update_booking(cur, body, booking_id: int):
-    data = dict(body)
+    bookings_admin.require_filled(body)
     # 日期時間從 JSON 進來是字串，轉成 date/time 才能跟資料庫的值比對
-    if data.get("session_date") or data.get("session_time"):
-        try:
-            d, t = _parse_slot(data)
-            data["session_date"], data["session_time"] = d, t
-        except BookingError:
-            raise
+    d, t = _parse_slot(body)
+    data = {**body, "session_date": d, "session_time": t}
     before = bookings_db.get_booking(cur, booking_id)
     notices: list[str] = []
     changed = bookings_admin.update(cur, booking_id, data, notices=notices)

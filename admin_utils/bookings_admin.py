@@ -18,6 +18,7 @@ from db.bookings import (
     AWAITING_DEPOSIT,
     DAY_TYPES,
     DUE_SQL,
+    MONEY_MAX,
     TAB_LABEL,
     VALID_STATUSES,
     BookingError,
@@ -162,6 +163,32 @@ def overview(cur) -> dict:
     return {tab: list_tab(cur, tab) for tab in reachable_tabs(cur)}
 
 
+_REQUIRED = (("mmg_id", "劇本"), ("player_id", "預訂者"), ("session_date", "日期"), ("session_time", "時間"))
+
+
+def require_filled(data: dict) -> None:
+    """新增與編輯都要有的四項。缺了就一次說出是哪幾項。"""
+    missing = [label for key, label in _REQUIRED if not data.get(key)]
+    if missing:
+        raise BookingError(f"還沒有填{'、'.join(missing)}")
+
+
+def _deposit(cur, data: dict) -> int:
+    """取出訂金：0 以上、最多 7 位數的整數，沒填算 0。
+
+    ★ 不收訂金的店一律 0，收到什麼都不理。那種店畫面上沒有這個欄位，
+      值只可能來自手打 API——而 record_deposit 在那種店本來就不會跑，
+      放行只會在紀錄裡留下一個沒有人收過、也不會影響任何流程的金額。
+    """
+    if not functions.deposit_required(cur):
+        return 0
+    value = data.get("deposit") or 0
+    # bool 是 int 的子類別，JSON 的 true 會混進來變成 1。
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MONEY_MAX:
+        raise BookingError("訂金必須是 0 以上、最多 7 位數的整數")
+    return value
+
+
 def create(cur, data: dict, *, notices: list | None = None) -> int:
     """管理員手動建立一筆場次（電話預約之類的）。回傳新的 id。notices 見 update。
 
@@ -298,11 +325,8 @@ def update(cur, booking_id: int, data: dict, *, creating: bool = False,
     new = {
         "mmg_id": data.get("mmg_id"), "player_id": data.get("player_id"),
         "session_date": data.get("session_date"), "session_time": data.get("session_time"),
-        # ★ 不收訂金的店一律 0，收到什麼都不理。那種店畫面上沒有這個欄位，
-        #   值只可能來自手打 API——而 record_deposit 在那種店本來就不會跑，
-        #   放行只會在紀錄裡留下一個沒有人收過、也不會影響任何流程的金額。
         "status": status,
-        "deposit": int(data.get("deposit") or 0) if functions.deposit_required(cur) else 0,
+        "deposit": _deposit(cur, data),
         "note": (data.get("note") or "").strip() or None,
         "gm_user_ids": list(gm_user_ids), "gm_confirmed": gm_confirmed,
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from auth_utils.user_status import active_sql
 from db import functions, listing
 
 
@@ -28,7 +29,7 @@ def _row_to_dict(cur, row) -> dict:
         if guids and not single:
             cur.execute(
                 "SELECT id, name FROM users "
-                " WHERE id = ANY(%s) AND status = 'active' ORDER BY id",
+                f" WHERE id = ANY(%s) AND {active_sql()} ORDER BY id",
                 (guids,),
             )
             gms = [{"id": i, "name": n} for i, n in cur.fetchall()]

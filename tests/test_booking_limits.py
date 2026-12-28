@@ -198,6 +198,21 @@ def test_simultaneous_requests_from_one_player_cannot_slip_past_the_limit(shop):
     assert shop.rows(shop.one.id) == 1
 
 
+def test_position_follows_who_got_the_slot_first(shop):
+    """先開始、但比較晚輪到的那一筆排在後面，不會跟先訂到的人都說自己是第 1 序位。"""
+    import tenancy
+    from db.bookings import create_booking
+
+    day = _day(3)
+    with tenancy.use("shop-a"), psycopg.connect(shop.url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT now()")  # 這筆交易從這裡開始，還沒輪到
+        first = shop.book(shop.one, day, "14:00")
+        assert (first.status_code, first.get_json()["position"]) == (201, 1)
+        late = create_booking(cur, mmg_id=shop.mmg, player_id=shop.two.id, session_date=day,
+                              session_time=dt.time(14), gm_user_ids=[None] * 4)
+        assert late.position == 2
+
+
 def test_the_store_itself_is_not_limited(shop, tokens):
     """後台代訂、店家人員用網站或 LINE 訂場，都不套玩家的上限，也不看最遠幾天。"""
     import tenancy

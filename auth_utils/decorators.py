@@ -120,8 +120,8 @@ def _authenticate() -> tuple[dict | None, tuple | None]:
     if user["role"] > 1:
         retry_after = guard.check_rate(user["id"])
         if retry_after is not None:
-            _log_incident(user["id"], user["email"], guard.KIND_RATE_LIMIT,
-                          f"每分鐘超過 {guard.RATE_LIMIT_PER_MINUTE} 次")
+            log_incident(user, guard.KIND_RATE_LIMIT,
+                         f"每分鐘超過 {guard.RATE_LIMIT_PER_MINUTE} 次")
             resp = jsonify({"error": "請求過於頻繁，請稍候再試", "code": "rate_limited"})
             resp.headers["Retry-After"] = str(retry_after)
             return None, (resp, 429)
@@ -171,8 +171,9 @@ def admin_display_name() -> str | None:
     return name
 
 
-def _log_incident(user_id: int, email: str, kind: str, detail: str) -> None:
-    """把異常寫進 abuse_log；如果這一筆讓點數到了門檻，順便把人踢下線。
+def log_incident(user: dict, kind: str, detail: str) -> None:
+    """把異常寫進 abuse_log 並通知管理員；如果這一筆讓點數到了門檻，順便把人踢下線。
+    兩種記點（請求太頻繁、app.bad_request）都走這一支。
 
     ★ 同一個人一直觸發時，不是每一次都開連線寫（見 burst.py）：加點與停權只在每一陣
       的第一次決定，其餘只是次數。
@@ -182,12 +183,14 @@ def _log_incident(user_id: int, email: str, kind: str, detail: str) -> None:
 
     ★ record() 內部會在「開了新的一列」時加點並改狀態（見 guard.py）。
       這裡負責善後的兩件事，而且必須一起做：刪 session 把人踢下線，
-      清權限快取讓他不能立刻重新登入。
+      清權限快取讓他不能立刻重新登入。不放進 guard 是因為循環相依：sessions 與
+      whitelist 都會 import guard。
 
     ★ 通知信在 commit **之後**才送出。順序反過來的話，一個最後被 rollback
       掉的記點會留下一封「某某被停權了」的信，而管理員去看會找不到那個人
       的紀錄——信收不回來，只能不要寄錯。
     """
+    user_id = user["id"]
     if burst.absorb("abuse_log", user_id, kind, {"path": request.path, "detail": detail}):
         return
     outbox = None
@@ -196,11 +199,11 @@ def _log_incident(user_id: int, email: str, kind: str, detail: str) -> None:
             burst.flush(conn)
             with conn.cursor() as cur:
                 outcome, row_id = guard.record(cur, user_id, kind, request.path, detail)
-                cur.execute("SELECT status FROM users WHERE id = %s", (user_id,))
-                row = cur.fetchone()
-                if row and row[0] == "banned":
-                    sessions_mod.delete_sessions_for_email(cur, email)
-                    whitelist.invalidate(email)
+                # 看的是「這一次」有沒有觸發停權，不是讀狀態欄位：停權早已到期的人，欄位裡
+                # 還留著 banned，讀它的話隨便一次記點都會把他踢下線。
+                if outcome and outcome["ban"]:
+                    sessions_mod.delete_sessions_for_email(cur, user["email"])
+                    whitelist.invalidate(user["email"])
                 outbox = notify_events.on_abuse(cur, user_id, kind, outcome)
                 conn.commit()
         burst.opened("abuse_log", user_id, kind, row_id)
