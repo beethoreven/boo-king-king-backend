@@ -61,7 +61,7 @@ boo-king-king/                 ← meta repo（不部署）
 
 ### 防超賣：先鎖場次，再數容量
 
-- 建立預約時先拿這個場次的 advisory lock（鍵是「劇本＋日期＋時間」），拿到之後才數容量。容量是 `mmg.waitlist_limit` 組，包含已成立的那一組。主持人撞期另有一把 per-GM 的鎖；要拿好幾把鎖時一律依排序取得，避免死鎖。實作在 `db/bookings.py` 的 `_lock_slot` / `_lock_gms`。
+- 建立預約時先拿這個場次的 advisory lock（鍵是「劇本＋日期＋時間」），拿到之後才數容量。容量是 `mmg.waitlist_limit` 組。已經有一組成立的時段不再收新的預約，不管容量還剩多少。主持人撞期另有一把 per-GM 的鎖；要拿好幾把鎖時一律依排序取得，避免死鎖。實作在 `db/bookings.py` 的 `_lock_slot` / `_lock_gms`。
 - 冪等鍵：`UNIQUE (request_id)` 加 `ON CONFLICT DO NOTHING`。前端在「按下送出」那一刻產生一組 UUID；日期、時間、主持人任一改變就換新的，否則改了日期再送會被當成同一筆。
 - 重試只在應用層做、以 `request_id` 為鍵。連線層或連線池層的自動重試會在不知道上一次有沒有成功的情況下再送一次，製造超賣。
 - 場次時間一律是整分。畫面與信件只講到分，鎖、容量與序位也要是同一個精度；收參數時擋一次，資料表的約束再擋一次。
@@ -80,7 +80,7 @@ boo-king-king/                 ← meta repo（不部署）
 |---|---|---|
 | `ended` | 已成立、而且場次時間加劇本時長已過 → 標成已結束 | 玩過的場次永遠停在「已成立」 |
 | `cancelled` | 日期已過卻還沒走完流程的預約 → 取消 | 待辦愈積愈多，容量計算會把作廢的組別繼續算進去 |
-| `waitlist_expired` | 候補掛超過 3 天、而且正選還在 → 取消 | 介面明寫「候補將於三天後自動失效」，承諾跳票 |
+| `waitlist_expired` | 候補掛超過 3 天、而且正選還在 → 取消 | 同時段已經有別組成立，剩下的幾組卻一直掛在等待中 |
 | `listing` | 劇本上下架狀態落地 | 只影響管理員看到的欄位；玩家端每次查詢即時算 |
 | `audit_purged` | 刪掉超過 180 天的管理操作紀錄 | 紀錄留超過說好的保留期限 |
 | `intro_views_saved`／`intro_views_purged` | 簡介頁瀏覽紀錄寫進資料庫、刪掉超過 90 天的 | 暫存在記憶體的紀錄要等有人登入操作才寫；舊的留超過隱私權政策寫的 90 天 |
@@ -423,7 +423,7 @@ A fresh connection per request means every request pays the cost of establishing
 
 ### No Overselling: Lock the Session, Then Count
 
-- Creating a booking first takes the session's advisory lock (keyed by script + date + time) and only then counts capacity. Capacity is `mmg.waitlist_limit` groups, including the confirmed one. Game-master double-booking has its own per-GM lock; whenever several locks are needed they are taken in sorted order, so they cannot deadlock. See `_lock_slot` / `_lock_gms` in `db/bookings.py`.
+- Creating a booking first takes the session's advisory lock (keyed by script + date + time) and only then counts capacity. Capacity is `mmg.waitlist_limit` groups. A slot with a confirmed group takes no further bookings, however much capacity is left. Game-master double-booking has its own per-GM lock; whenever several locks are needed they are taken in sorted order, so they cannot deadlock. See `_lock_slot` / `_lock_gms` in `db/bookings.py`.
 - Idempotency key: `UNIQUE (request_id)` with `ON CONFLICT DO NOTHING`. The frontend generates a UUID the moment "submit" is pressed, and a new one whenever the date, time or game master changes — otherwise resubmitting with a different date would count as the same booking.
 - Retries happen only at the application level, keyed by `request_id`. Automatic retries at the connection or pool level resend without knowing whether the first attempt succeeded, which is how overselling happens.
 - Session times are always whole minutes. Screens and emails only speak in minutes, so locks, capacity and queue positions must use the same precision; it is checked once when parameters arrive and again by a table constraint.
@@ -442,7 +442,7 @@ The daily batch in `jobs.py` does the following in one request, each step in its
 |---|---|---|
 | `ended` | Confirmed sessions whose time plus the script's duration has passed → mark ended | Sessions already played stay "confirmed" forever |
 | `cancelled` | Bookings whose date has passed without completing the flow → cancel | The to-do list keeps growing, and capacity still counts groups that are long void |
-| `waitlist_expired` | Waitlist entries older than 3 days while the confirmed group still stands → cancel | The UI promises "waitlist entries expire after three days"; the promise breaks |
+| `waitlist_expired` | Waitlist entries older than 3 days while the confirmed group still stands → cancel | Another group already has the slot, yet the remaining ones stay pending indefinitely |
 | `listing` | Persist the listed/delisted status | Only affects a column admins see; the player side computes it live on every query |
 | `audit_purged` | Delete admin audit-log entries older than 180 days | Entries are kept past the promised retention period |
 | `intro_views_saved` / `intro_views_purged` | Write buffered intro-page views to the database; delete those older than 90 days | Buffered views wait in memory until someone signs in; old ones outlive the 90 days the privacy policy states |

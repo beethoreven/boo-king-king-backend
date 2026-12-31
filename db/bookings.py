@@ -935,12 +935,12 @@ def create_booking(
         )
 
     cur.execute(
-        "SELECT COUNT(*) FROM booking_record "
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'booked') FROM booking_record "
         "WHERE mmg_id = %s AND session_date = %s AND session_time = %s "
         "  AND status <> 'cancelled'",
         (mmg_id, session_date, session_time),
     )
-    current = cur.fetchone()[0]
+    current, confirmed = cur.fetchone()
 
     # ★ 狀態用推導的，不是靠欄位的預設值。assign＋收訂金（步經徑）推出來
     #   就是 gm_confirm，跟原本的 DEFAULT 一樣；single＋不收訂金的店則是
@@ -951,9 +951,16 @@ def create_booking(
     )
     # ── 先查再寫 ──────────────────────────────────────────────────
     #
-    # ★ 要不要拒絕，在寫入之前就已經算得出來（current 是上面數的，而且在 _lock_slot
+    # ★ 要不要拒絕，在寫入之前就已經算得出來（current 與 confirmed 是上面數的，而且在 _lock_slot
     #   裡），所以滿了的時候根本不寫。先寫、滿了才拋錯的話，每個呼叫點都得記得失敗
     #   要 rollback，漏掉的那一個就會回覆「已經有場次了」、資料庫卻多了一筆。
+    #
+    # ★ 已經有一組成立的時段不再收人，不管容量還剩多少：那一場確定會開，後來的人排進去
+    #   也開不成。時間重疊的其他時段由上面兩支撞期檢查擋；它們排除同一個時段，所以同一個
+    #   時段要在這裡擋。還沒有人成立時，大家照先後排序位。
+    if confirmed:
+        raise BookingError("這個時段已經被預約了，請改選其他時間",
+                           reason=REASON_SAME_TIME)
     if current >= capacity:
         # ★ 容量 1 的時段沒有「排隊」這回事，訊息要跟著換。
         #   原本一律講「已額滿（最多 N 組）」：對容量 1 的店家，那是把一個
@@ -1984,20 +1991,15 @@ def cancel_expired_batch(cur) -> int:
     return cur.rowcount
 
 
-# 候補的保存期限。玩家在加入一個「已經有人成立」的時段時被告知：正選沒
-# 取消的話，這張候補三天後自動失效。這個天數就是那句話的依據，改這裡的
-# 同時要改 booking.js 的 slotMessage()。
+# 候補的保存期限。已經有一組成立的時段不再收新的預約，所以候補只會是「大家都在排、
+# 後來其中一組成立」時剩下的那幾組。留幾天是為了成立的那一組取消時還能遞補。
 WAITLIST_EXPIRY_DAYS = 3
 
 
 def expire_stale_waitlist_batch(cur, *, days: int = WAITLIST_EXPIRY_DAYS) -> int:
     """把「排在已成立場次後面、且掛太久」的候補批次轉成 cancelled。
 
-    對應玩家看到的那句「若排定預約未取消，候補將於三天後自動失效」。
-    在這支存在之前那是一張空頭支票——訊息這樣寫，但沒有任何東西在做。
-
-    天數從**這張候補自己建立的時間**算起，不是從正選成立算起：那句話是
-    在玩家按下預約的當下對他說的，他理解的三天當然從那一刻開始。
+    天數從**這張候補自己建立的時間**算起，不是從正選成立算起。
 
     只在「該時段真的有一組 booked」時才失效。正選後來取消了的話，這張
     候補實際上已經遞補上去，沒有理由讓它過期。

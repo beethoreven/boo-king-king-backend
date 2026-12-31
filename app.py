@@ -1263,8 +1263,8 @@ def get_slot(mmg_id: int):
             # 各的話，畫面會說「您將排在第 2 序位」，按下送出卻被擋下來。
             capacity = bookings_db.effective_capacity(cur, item["waitlist_limit"])
 
-    # 這個時段有沒有已經成立的那一組。玩家看到的說法差很多：已經有人
-    # 成立了，後面排的就是候補；都還沒成立的話，大家只是先後順序不同。
+    # 這個時段有沒有已經成立的那一組。有的話不再收新的預約（同 create_booking）；
+    # 都還沒成立的話，大家只是先後順序不同，還可以排。
     has_booked = any(st == "booked" for _p, _b, _n, st, _d, _t2, _r in queue)
     payload = {
         "mmg_id": mmg_id,

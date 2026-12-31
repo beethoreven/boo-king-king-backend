@@ -213,6 +213,33 @@ def test_position_follows_who_got_the_slot_first(shop):
         assert late.position == 2
 
 
+def test_a_confirmed_slot_takes_no_more_bookings(shop):
+    """有一組成立之後，容量還有剩也不再收，後台代訂也一樣；那一組取消了才能再訂。"""
+    import tenancy
+    from admin_utils import bookings_admin
+    from db.bookings import REASON_SAME_TIME, BookingError
+
+    def confirmed(status):
+        with psycopg.connect(shop.url) as conn:
+            conn.execute("UPDATE booking_record SET status = %s WHERE player_id = %s", (status, shop.one.id))
+
+    day = _day(3)
+    assert shop.book(shop.one, day, "14:00").status_code == 201
+    confirmed("booked")
+    r = shop.book(shop.two, day, "14:00")
+    assert r.status_code == 409 and "已經被預約" in r.get_json()["error"]
+    with tenancy.use("shop-a"), psycopg.connect(shop.url) as conn, conn.cursor() as cur:
+        with pytest.raises(BookingError, match="已經被預約") as refused:
+            bookings_admin.create(cur, {
+                "mmg_id": shop.mmg, "player_id": shop.two.id, "session_date": day,
+                "session_time": dt.time(14, 0), "gm_user_ids": [1, None, None, None]})
+        assert refused.value.reason == REASON_SAME_TIME
+    assert shop.rows() == 1
+
+    confirmed("cancelled")
+    assert shop.book(shop.two, day, "14:00").status_code == 201
+
+
 def test_the_store_itself_is_not_limited(shop, tokens):
     """後台代訂、店家人員用網站或 LINE 訂場，都不套玩家的上限，也不看最遠幾天。"""
     import tenancy
